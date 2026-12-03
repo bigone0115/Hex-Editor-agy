@@ -1,0 +1,134 @@
+{
+  "version": "1.0",
+  "rules": [
+    {
+      "id": "proc_injection_remote_thread",
+      "category": "프로세스 인젝션",
+      "attack_id": "T1055",
+      "attack_name": "Process Injection",
+      "severity": "HIGH",
+      "apis": {
+        "all": ["VirtualAllocEx", "WriteProcessMemory"],
+        "any": ["CreateRemoteThread", "CreateRemoteThreadEx", "NtCreateThreadEx", "QueueUserAPC", "SetThreadContext", "ResumeThread"]
+      },
+      "description": "원격 프로세스 메모리 할당·기록 후 실행 흐름 주입(스레드 생성/APC/컨텍스트 변경) API 조합이 탐지되었습니다."
+    },
+    {
+      "id": "proc_hollowing_unmap",
+      "category": "프로세스 할로잉",
+      "attack_id": "T1055.012",
+      "attack_name": "Process Hollowing",
+      "severity": "CRITICAL",
+      "apis": {
+        "any": ["NtUnmapViewOfSection", "ZwUnmapViewOfSection"],
+        "all": ["WriteProcessMemory"]
+      },
+      "description": "대상 프로세스 이미지 섹션을 언매핑한 뒤 페이로드를 덮어쓰는 Process Hollowing 패턴이 탐지되었습니다."
+    },
+    {
+      "id": "anti_debugging",
+      "category": "안티디버깅",
+      "attack_id": "T1622",
+      "attack_name": "Debugger Evasion",
+      "severity": "MEDIUM",
+      "apis": {
+        "any": ["IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "NtSetInformationThread", "OutputDebugString*"]
+      },
+      "description": "디버거 연결 여부를 탐지하거나 분석을 방해하는 안티디버깅 API가 탐지되었습니다."
+    },
+    {
+      "id": "persistence_registry_run",
+      "category": "지속성 (레지스트리 Run 키)",
+      "attack_id": "T1547.001",
+      "attack_name": "Registry Run Keys / Startup Folder",
+      "severity": "HIGH",
+      "apis": {
+        "any": ["RegSetValueEx*", "RegCreateKeyEx*", "NtSetValueKey"]
+      },
+      "strings": {
+        "any": ["CurrentVersion\\Run", "CurrentVersion\\RunOnce", "Winlogon"]
+      },
+      "description": "레지스트리 기록 API와 Windows 자동 실행(Run/RunOnce) 경로 문자열이 함께 발견되었습니다."
+    },
+    {
+      "id": "persistence_service",
+      "category": "지속성 (Windows 서비스 등록)",
+      "attack_id": "T1543.003",
+      "attack_name": "Windows Service",
+      "severity": "HIGH",
+      "apis": {
+        "any": ["CreateService*", "ChangeServiceConfig*", "StartService*"]
+      },
+      "description": "Windows 서비스 생성·변경 API가 포함되어 영속성 확보 시도가 의심됩니다."
+    },
+    {
+      "id": "network_http_inet",
+      "category": "네트워크 통신 (HTTP/WinInet)",
+      "attack_id": "T1071.001",
+      "attack_name": "Application Layer Protocol: Web Protocols",
+      "severity": "MEDIUM",
+      "apis": {
+        "any": ["WinHttp*", "InternetOpen*", "InternetConnect*", "HttpSendRequest*", "URLDownloadToFile*"]
+      },
+      "description": "WinHTTP/WinInet 기반 외부 HTTP 통신 또는 파일 다운로드 API가 탐지되었습니다."
+    },
+    {
+      "id": "network_raw_socket",
+      "category": "네트워크 통신 (Winsock)",
+      "attack_id": "T1071",
+      "attack_name": "Application Layer Protocol",
+      "severity": "LOW",
+      "apis": {
+        "all": ["WSAStartup"],
+        "any": ["connect", "WSAConnect", "send", "recv", "WSASocket*"]
+      },
+      "description": "Winsock 기반 직접 소켓 네트워크 통신 API 조합이 탐지되었습니다."
+    },
+    {
+      "id": "crypto_api_usage",
+      "category": "암호화 API 사용",
+      "attack_id": "T1027",
+      "attack_name": "Obfuscated Files or Information",
+      "severity": "MEDIUM",
+      "apis": {
+        "any": ["CryptEncrypt", "CryptDecrypt", "CryptAcquireContext*", "BCryptEncrypt", "BCryptDecrypt", "BCryptGenerateSymmetricKey"]
+      },
+      "description": "Windows CryptoAPI/CNG 암호화·복호화 API가 탐지되었습니다 (페이로드 난독화 또는 데이터 암호화 가능)."
+    },
+    {
+      "id": "keylogging_input_capture",
+      "category": "키로깅 / 입력 감시",
+      "attack_id": "T1056.001",
+      "attack_name": "Input Capture: Keylogging",
+      "severity": "HIGH",
+      "apis": {
+        "any": ["SetWindowsHookEx*", "GetAsyncKeyState", "GetKeyState", "GetKeyboardState"]
+      },
+      "description": "전역 키보드 훅 또는 키 입력 상태 폴링(키로깅 의심) API가 탐지되었습니다."
+    },
+    {
+      "id": "dynamic_api_resolution",
+      "category": "동적 API 로딩",
+      "attack_id": "T1106",
+      "attack_name": "Native API / Dynamic Resolution",
+      "severity": "LOW",
+      "apis": {
+        "all": ["GetProcAddress"],
+        "any": ["LoadLibrary*", "LdrLoadDll", "GetModuleHandle*"]
+      },
+      "description": "런타임에 DLL과 함수 주소를 동적으로 해석하는 API 조합이 탐지되었습니다 (정적 Import 은닉에 활용 가능)."
+    },
+    {
+      "id": "privilege_token_manipulation",
+      "category": "토큰·권한 조작",
+      "attack_id": "T1134",
+      "attack_name": "Access Token Manipulation",
+      "severity": "MEDIUM",
+      "apis": {
+        "all": ["OpenProcessToken"],
+        "any": ["AdjustTokenPrivileges", "DuplicateTokenEx", "ImpersonateLoggedOnUser"]
+      },
+      "description": "프로세스 보안 토큰 열기 및 권한 상승/복제 API 조합이 탐지되었습니다."
+    }
+  ]
+}

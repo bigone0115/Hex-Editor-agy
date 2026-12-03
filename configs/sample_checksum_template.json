@@ -1,0 +1,31 @@
+{
+  "name": "AGY_PACKET_WITH_CHECKSUM",
+  "description": "정적 + 동적 변수 기반 체크섬 선언 예제 (JSON 템플릿)",
+  "endian": "le",
+  "fields": [
+    { "name": "magic", "type": "ascii", "offset": 0, "length": 4, "color": "#E5A93C" },
+    { "name": "payload_len", "type": "uint32", "offset": 4, "color": "#4A90E2" },
+    { "name": "header_crc", "type": "uint32", "offset": 8, "color": "#98C379" },
+    { "name": "footer_crc16", "type": "uint16", "offset": 12, "color": "#56B6C2", "readonly": true }
+  ],
+  "checksums": [
+    {
+      "field": "header_crc",
+      "label": "패킷 전체 CRC-32 (자기 자신 제외)",
+      "algorithm": "CRC-32",
+      "start": 0,
+      "length": "14 + payload_len",
+      "exclude_self": true,
+      "endian": "le"
+    },
+    {
+      "field": "footer_crc16",
+      "label": "헤더 앞 8바이트 CRC-16 (읽기 전용)",
+      "algorithm": "CRC-16/CCITT-FALSE",
+      "start": 0,
+      "end": 8,
+      "exclude_self": true,
+      "endian": "be"
+    }
+  ]
+}

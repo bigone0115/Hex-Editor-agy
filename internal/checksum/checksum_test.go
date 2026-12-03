@@ -1,0 +1,329 @@
+package checksum
+
+import (
+	"bytes"
+	"compress/flate"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"testing"
+
+	"hex_editor_agy/internal/buffer"
+)
+
+func buildTestPNG(chunks [][2]string) []byte {
+	var out bytes.Buffer
+	out.Write([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})
+	for _, ch := range chunks {
+		cType := []byte(ch[0])
+		cData := []byte(ch[1])
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(cData)))
+		out.Write(lenBuf[:])
+		out.Write(cType)
+		out.Write(cData)
+		h := crc32.NewIEEE()
+		h.Write(cType)
+		h.Write(cData)
+		out.Write(h.Sum(nil))
+	}
+	return out.Bytes()
+}
+
+func buildMinimalPE(size int, setValidChecksum bool) ([]byte, int) {
+	if size < 512 {
+		size = 512
+	}
+	raw := make([]byte, size)
+	copy(raw[0:2], []byte("MZ"))
+	lfanew := 0x80
+	binary.LittleEndian.PutUint32(raw[60:64], uint32(lfanew))
+	copy(raw[lfanew:lfanew+4], []byte("PE\x00\x00"))
+	binary.LittleEndian.PutUint16(raw[lfanew+4:lfanew+6], 0x8664)  // AMD64
+	binary.LittleEndian.PutUint16(raw[lfanew+6:lfanew+8], 1)       // 1 section
+	binary.LittleEndian.PutUint16(raw[lfanew+20:lfanew+22], 0x00F0) // SizeOfOptionalHeader = 240
+	optOff := lfanew + 24
+	binary.LittleEndian.PutUint16(raw[optOff:optOff+2], 0x020B)       // PE32+
+	binary.LittleEndian.PutUint32(raw[optOff+16:optOff+20], 0x00001000) // EntryPoint
+	binary.LittleEndian.PutUint32(raw[optOff+56:optOff+60], 0x00004000) // SizeOfImage
+	csumOff := optOff + 64
+	if setValidChecksum {
+		v, _ := computePECheckSumStreaming(bytes.NewReader(raw), int64(len(raw)), int64(csumOff))
+		binary.LittleEndian.PutUint32(raw[csumOff:csumOff+4], v)
+	}
+	return raw, csumOff
+}
+
+func buildZIPSingleEntry(name string, payload []byte, method uint16, flags uint16, corruptCRC bool) []byte {
+	var comp []byte
+	if method == 8 {
+		var cb bytes.Buffer
+		fw, _ := flate.NewWriter(&cb, flate.DefaultCompression)
+		_, _ = fw.Write(payload)
+		_ = fw.Close()
+		comp = cb.Bytes()
+	} else {
+		comp = payload
+	}
+	crc := crc32.ChecksumIEEE(payload)
+	if corruptCRC {
+		crc ^= 0xDEADBEEF
+	}
+	var out bytes.Buffer
+	// Local File Header
+	out.Write([]byte{'P', 'K', 0x03, 0x04})
+	binary.Write(&out, binary.LittleEndian, uint16(20))
+	binary.Write(&out, binary.LittleEndian, flags)
+	binary.Write(&out, binary.LittleEndian, method)
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, crc)
+	binary.Write(&out, binary.LittleEndian, uint32(len(comp)))
+	binary.Write(&out, binary.LittleEndian, uint32(len(payload)))
+	binary.Write(&out, binary.LittleEndian, uint16(len(name)))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	out.WriteString(name)
+	out.Write(comp)
+
+	// Central Directory File Header
+	cdStart := out.Len()
+	out.Write([]byte{'P', 'K', 0x01, 0x02})
+	binary.Write(&out, binary.LittleEndian, uint16(20))
+	binary.Write(&out, binary.LittleEndian, uint16(20))
+	binary.Write(&out, binary.LittleEndian, flags)
+	binary.Write(&out, binary.LittleEndian, method)
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, crc)
+	binary.Write(&out, binary.LittleEndian, uint32(len(comp)))
+	binary.Write(&out, binary.LittleEndian, uint32(len(payload)))
+	binary.Write(&out, binary.LittleEndian, uint16(len(name)))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint32(0))
+	binary.Write(&out, binary.LittleEndian, uint32(0))
+	out.WriteString(name)
+	cdSize := out.Len() - cdStart
+
+	// EOCD
+	out.Write([]byte{'P', 'K', 0x05, 0x06})
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	binary.Write(&out, binary.LittleEndian, uint16(1))
+	binary.Write(&out, binary.LittleEndian, uint16(1))
+	binary.Write(&out, binary.LittleEndian, uint32(cdSize))
+	binary.Write(&out, binary.LittleEndian, uint32(cdStart))
+	binary.Write(&out, binary.LittleEndian, uint16(0))
+	return out.Bytes()
+}
+
+func TestPNGChecksumInspectRepairAndSingleUndoRedo(t *testing.T) {
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 16)
+	binary.BigEndian.PutUint32(ihdr[4:8], 16)
+	ihdr[8] = 8
+	ihdr[9] = 6
+
+	pngRaw := buildTestPNG([][2]string{
+		{"IHDR", string(ihdr)},
+		{"tEXt", "Author\x00AGY"},
+		{"IEND", ""},
+	})
+
+	buf := buffer.New(pngRaw, "")
+	// 1. Valid PNG -> all OK
+	rep := Inspect(buf, int64(buf.Len()))
+	if rep.Format != "PNG" || len(rep.Entries) != 3 {
+		t.Fatalf("expected 3 PNG entries, got %+v", rep)
+	}
+	for _, e := range rep.Entries {
+		if e.Status != StatusOK {
+			t.Fatalf("expected OK for %s, got %s (%s)", e.Path, e.Status, e.Reason)
+		}
+	}
+
+	// 2. Corrupt 2 chunks' payloads (IHDR width & tEXt byte) -> 2 MISMATCH + 1 OK
+	buf.WriteByte(19, 32, "change width")
+	buf.WriteByte(int(rep.Entries[1].RangeOffset)+5, 'X', "change tEXt")
+
+	repBad := Inspect(buf, int64(buf.Len()))
+	if repBad.Entries[0].Status != StatusMismatch || repBad.Entries[1].Status != StatusMismatch || repBad.Entries[2].Status != StatusOK {
+		t.Fatalf("expected 2 MISMATCH + 1 OK, got %+v", repBad.Entries)
+	}
+
+	// 3. Apply both repairs in ONE atomic Undo step
+	sel := []bool{true, true, false}
+	n, err := ApplyRepairs(buf, repBad.Entries, sel)
+	if err != nil || n != 2 {
+		t.Fatalf("ApplyRepairs failed: n=%d err=%v", n, err)
+	}
+
+	repFixed := Inspect(buf, int64(buf.Len()))
+	for _, e := range repFixed.Entries {
+		if e.Status != StatusOK {
+			t.Fatalf("expected OK after repair for %s, got %s", e.Path, e.Status)
+		}
+	}
+
+	// 4. Single Undo must revert BOTH repaired CRCs at once
+	if _, _, ok := buf.Undo(); !ok {
+		t.Fatalf("expected Undo to succeed")
+	}
+	repUndone := Inspect(buf, int64(buf.Len()))
+	if repUndone.Entries[0].Status != StatusMismatch || repUndone.Entries[1].Status != StatusMismatch {
+		t.Fatalf("single Undo should revert both CRCs, got %+v", repUndone.Entries)
+	}
+
+	// 5. Single Redo must restore BOTH repaired CRCs at once
+	if _, _, ok := buf.Redo(); !ok {
+		t.Fatalf("expected Redo to succeed")
+	}
+	repRedone := Inspect(buf, int64(buf.Len()))
+	for _, e := range repRedone.Entries {
+		if e.Status != StatusOK {
+			t.Fatalf("expected OK after Redo for %s, got %s", e.Path, e.Status)
+		}
+	}
+}
+
+func TestPEChecksumNormalCorruptAndRepair(t *testing.T) {
+	raw, csumOff := buildMinimalPE(1024, true)
+	buf := buffer.New(raw, "")
+
+	rep := Inspect(buf, int64(buf.Len()))
+	if rep.Format != "PE" || len(rep.Entries) != 1 || rep.Entries[0].Status != StatusOK {
+		t.Fatalf("expected valid PE checksum, got %+v", rep)
+	}
+
+	// Mutate a byte in the PE body
+	buf.WriteByte(512, 0x90, "patch body")
+	repBad := Inspect(buf, int64(buf.Len()))
+	if len(repBad.Entries) != 1 || repBad.Entries[0].Status != StatusMismatch || !repBad.Entries[0].CanRepair {
+		t.Fatalf("expected repairable PE mismatch, got %+v", repBad)
+	}
+	if repBad.Entries[0].FieldOffset != int64(csumOff) || !repBad.Entries[0].ExcludeSelf {
+		t.Fatalf("unexpected PE checksum metadata: %+v", repBad.Entries[0])
+	}
+
+	if _, err := ApplyRepairs(buf, repBad.Entries, []bool{true}); err != nil {
+		t.Fatalf("PE repair failed: %v", err)
+	}
+	repFixed := Inspect(buf, int64(buf.Len()))
+	if repFixed.Entries[0].Status != StatusOK {
+		t.Fatalf("expected PE OK after repair, got %+v", repFixed.Entries[0])
+	}
+}
+
+func TestZIPChecksumStoreDeflateAndUnsupportedGuards(t *testing.T) {
+	// 1. Store (method 0) corrupted -> repairable
+	zStore := buildZIPSingleEntry("a.txt", []byte("hello zip store"), 0, 0, true)
+	bufStore := buffer.New(zStore, "")
+	rep := Inspect(bufStore, int64(bufStore.Len()))
+	if len(rep.Entries) != 1 || rep.Entries[0].Status != StatusMismatch || !rep.Entries[0].CanRepair {
+		t.Fatalf("expected repairable ZIP store mismatch, got %+v", rep)
+	}
+	if _, err := ApplyRepairs(bufStore, rep.Entries, []bool{true}); err != nil {
+		t.Fatalf("ZIP store repair failed: %v", err)
+	}
+	if rep2 := Inspect(bufStore, int64(bufStore.Len())); rep2.Entries[0].Status != StatusOK {
+		t.Fatalf("expected ZIP store OK after repair, got %+v", rep2.Entries[0])
+	}
+
+	// 2. Deflate (method 8) corrupted header CRC -> decompressible -> repairable
+	zDeflate := buildZIPSingleEntry("b.txt", []byte("hello zip deflate compression payload 12345"), 8, 0, true)
+	bufDef := buffer.New(zDeflate, "")
+	repDef := Inspect(bufDef, int64(bufDef.Len()))
+	if len(repDef.Entries) != 1 || repDef.Entries[0].Status != StatusMismatch || !repDef.Entries[0].CanRepair {
+		t.Fatalf("expected repairable ZIP deflate mismatch, got %+v", repDef)
+	}
+
+	// 3. Encrypted ZIP (flag bit 0) -> UNSUPPORTED, CanRepair=false
+	zEnc := buildZIPSingleEntry("secret.txt", []byte("enc"), 0, 0x0001, true)
+	repEnc := Inspect(bytes.NewReader(zEnc), int64(len(zEnc)))
+	if len(repEnc.Entries) != 1 || repEnc.Entries[0].Status != StatusUnsupported || repEnc.Entries[0].CanRepair {
+		t.Fatalf("expected encrypted ZIP to be UNSUPPORTED and non-repairable, got %+v", repEnc)
+	}
+
+	// 4. Unsupported compression method (e.g. 99) -> UNSUPPORTED, CanRepair=false
+	zUnsup := buildZIPSingleEntry("x.bin", []byte("raw"), 99, 0, true)
+	repUnsup := Inspect(bytes.NewReader(zUnsup), int64(len(zUnsup)))
+	if len(repUnsup.Entries) != 1 || repUnsup.Entries[0].Status != StatusUnsupported || repUnsup.Entries[0].CanRepair {
+		t.Fatalf("expected unsupported method to block repair, got %+v", repUnsup)
+	}
+}
+
+type failingReaderAt struct{}
+
+func (failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return 0, errors.New("simulated I/O read error")
+}
+
+func TestMalformedTruncatedOverflowAndReadErrorSafety(t *testing.T) {
+	// 1. Truncated PNG
+	truncPNG := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00}
+	rep1 := Inspect(bytes.NewReader(truncPNG), int64(len(truncPNG)))
+	if len(rep1.Entries) == 0 || rep1.Entries[0].Status != StatusError {
+		t.Fatalf("expected ERROR for truncated PNG, got %+v", rep1)
+	}
+
+	// 2. Malicious huge chunk length (0xFFFFFFFF)
+	badLenPNG := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 'I', 'H', 'D', 'R', 0, 0, 0, 0}
+	rep2 := Inspect(bytes.NewReader(badLenPNG), int64(len(badLenPNG)))
+	if len(rep2.Entries) == 0 || rep2.Entries[0].Status != StatusError {
+		t.Fatalf("expected ERROR for malicious PNG length, got %+v", rep2)
+	}
+
+	// 3. PE with e_lfanew overflow
+	badPE := make([]byte, 128)
+	copy(badPE[0:2], []byte("MZ"))
+	binary.LittleEndian.PutUint32(badPE[60:64], 0x7FFFFFF0)
+	rep3 := Inspect(bytes.NewReader(badPE), int64(len(badPE)))
+	if len(rep3.Entries) == 0 || rep3.Entries[0].Status != StatusError {
+		t.Fatalf("expected ERROR for PE e_lfanew overflow, got %+v", rep3)
+	}
+
+	// 4. Failing ReaderAt
+	rep4 := Inspect(failingReaderAt{}, 1024)
+	if len(rep4.Warnings) == 0 {
+		t.Fatalf("expected warning on ReaderAt failure")
+	}
+
+	// 5. Generic EvaluateSpec with ExcludeSelf & CRC-16/Adler-32/CRC-32C
+	data := []byte{0x10, 0x20, 0x00, 0x00, 0x30, 0x40}
+	e := EvaluateSpec(bytes.NewReader(data), int64(len(data)), ChecksumSpec{
+		Path:          "Custom.CRC16",
+		AlgorithmName: "CRC-16/CCITT-FALSE",
+		FieldOffset:   2,
+		FieldLength:   2,
+		BigEndian:     true,
+		RangeOffset:   0,
+		RangeLength:   6,
+		ExcludeSelf:   true,
+	})
+	if e.Status != StatusMismatch || !e.CanRepair || len(e.ExpectedBytes) != 2 {
+		t.Fatalf("unexpected EvaluateSpec result: %+v", e)
+	}
+}
+
+func TestLargePieceTableZeroMaterialization(t *testing.T) {
+	const bigSize = 8*1024*1024 + 4096 // > 8 MB
+	raw, _ := buildMinimalPE(bigSize, false)
+	buf := buffer.NewPieceTableBuffer(raw, "")
+
+	rep := Inspect(buf, int64(buf.Len()))
+	if rep.Format != "PE" || len(rep.Entries) != 1 || !rep.Entries[0].CanRepair {
+		t.Fatalf("expected PE mismatch on large Piece Table, got %+v", rep)
+	}
+	if _, err := ApplyRepairs(buf, rep.Entries, []bool{true}); err != nil {
+		t.Fatalf("ApplyRepairs on large Piece Table failed: %v", err)
+	}
+	rep2 := Inspect(buf, int64(buf.Len()))
+	if rep2.Entries[0].Status != StatusOK {
+		t.Fatalf("expected OK after large Piece Table repair, got %+v", rep2.Entries[0])
+	}
+	if buf.MaterializeCount() != 0 {
+		t.Fatalf("expected 0 full materializations on 8MB+ Piece Table checksum inspect/repair, got %d", buf.MaterializeCount())
+	}
+}

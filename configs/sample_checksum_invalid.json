@@ -1,0 +1,52 @@
+{
+  "name": "INVALID_CHECKSUM_DIAGNOSTICS_DEMO",
+  "description": "의도적으로 잘못된 체크섬 선언 예제 — 각 항목의 예상 진단을 검증하는 용도입니다.",
+  "endian": "le",
+  "fields": [
+    { "name": "crc_a", "type": "uint32", "offset": 0 },
+    { "name": "crc_b", "type": "uint32", "offset": 4 },
+    { "name": "bad_width_crc", "type": "uint16", "offset": 8 }
+  ],
+  "checksums": [
+    {
+      "field": "crc_a",
+      "label": "예상 진단: 순환 의존 차단 (crc_a <-> crc_b)",
+      "algorithm": "CRC-32",
+      "start": 0,
+      "length": 8,
+      "exclude_self": true
+    },
+    {
+      "field": "crc_b",
+      "label": "예상 진단: 순환 의존 차단 (crc_b <-> crc_a)",
+      "algorithm": "CRC-32",
+      "start": 0,
+      "length": 8,
+      "exclude_self": true
+    },
+    {
+      "field": "bad_width_crc",
+      "label": "예상 진단: 저장 폭(2B) != CRC-32(4B)",
+      "algorithm": "CRC-32",
+      "start": 0,
+      "length": 4,
+      "exclude_self": true
+    },
+    {
+      "field": "missing_field",
+      "label": "예상 진단: 존재하지 않는 필드 참조",
+      "algorithm": "CRC-32",
+      "start": 0,
+      "length": 4,
+      "exclude_self": true
+    },
+    {
+      "field": "crc_a",
+      "label": "예상 진단: 지원하지 않는 알고리즘",
+      "algorithm": "MD5-UNSUPPORTED",
+      "start": 0,
+      "length": 4,
+      "exclude_self": true
+    }
+  ]
+}

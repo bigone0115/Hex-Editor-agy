@@ -1,0 +1,104 @@
+name: AGY-HEX CI & Fuzzing
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  schedule:
+    # Weekly deep fuzzing every Sunday at 03:00 UTC
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build, Vet & Race Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build all packages
+        run: go build ./...
+
+      - name: Run go vet
+        # stdmethods is disabled because BinaryBuffer.WriteByte preserves existing public API.
+        run: go vet -stdmethods=false ./...
+
+      - name: Run unit tests with race detector
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+  fuzz:
+    name: Go Fuzzing Regression Suite
+    runs-on: windows-latest
+    needs: build-and-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: ./internal/templates
+            target: FuzzParseBuffer
+          - pkg: ./internal/templates
+            target: FuzzScriptTemplate
+          - pkg: ./internal/yara
+            target: FuzzParseAndScanYARA
+          - pkg: ./internal/patch
+            target: FuzzApplyIPS
+          - pkg: ./internal/patch
+            target: FuzzApplyBPS
+          - pkg: ./internal/patch
+            target: FuzzApplyBSDiff
+          - pkg: ./internal/checksum
+            target: FuzzInspectZIP
+          - pkg: ./internal/checksum
+            target: FuzzInspectPNG
+          - pkg: ./internal/checksum
+            target: FuzzInspectPE
+          - pkg: ./internal/diff
+            target: FuzzCompareStructures
+          - pkg: ./internal/disasm
+            target: FuzzDisassembleAllArchs
+          - pkg: ./internal/carve
+            target: FuzzCarve
+          - pkg: ./internal/peanalysis
+            target: FuzzAnalyzePE
+          - pkg: ./internal/ioc
+            target: FuzzScanIOC
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Determine fuzz duration
+        id: cfg
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "schedule") {
+            "fuzztime=10m" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "fuzztime=30s" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Run ${{ matrix.target }}
+        run: go test -run=^$ -fuzz=^${{ matrix.target }}$ -fuzztime=${{ steps.cfg.outputs.fuzztime }} -fuzzminimizetime=2s -parallel=1 ${{ matrix.pkg }}
+
+      - name: Upload fuzz crash inputs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: ignore

@@ -1,0 +1,21 @@
+# Compiled binaries & build outputs
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local runtime state & generated reports
+configs/user_settings.json
+configs/recent_files.json
+forensic_report.md
+*.bak
+*.tmp
+.agy_*.tmp
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,17 @@
+{
+  "name": "CUSTOM_BINARY_PACKET_V1",
+  "description": "사용자 정의 바이너리 구조체 템플릿 예제 (좌측 구조체 트리 [템플릿 불러오기]로 로드 가능)",
+  "endian": "le",
+  "fields": [
+    { "name": "magic_header", "type": "ascii", "offset": 0, "length": 4, "color": "#E5A93C" },
+    { "name": "version_major", "type": "uint8", "offset": 4, "color": "#56B6C2" },
+    { "name": "version_minor", "type": "uint8", "offset": 5, "color": "#56B6C2" },
+    { "name": "build_year", "type": "uint16", "offset": 6, "color": "#4A90E2" },
+    { "name": "timestamp", "type": "uint32", "offset": 8, "color": "#98C379" },
+    { "name": "entry_point", "type": "uint32", "offset": 12, "color": "#E06C75" },
+    { "name": "payload_size", "type": "uint32", "offset": 16, "color": "#4A90E2" },
+    { "name": "header_size", "type": "uint32", "offset": 20, "color": "#4A90E2" },
+    { "name": "guard_magic", "type": "uint32", "offset": 24, "color": "#D19A66" },
+    { "name": "revision_tag", "type": "ascii", "offset": 28, "length": 4, "color": "#E5A93C" }
+  ]
+}
