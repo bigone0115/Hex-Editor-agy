@@ -75,6 +75,7 @@ type PEImportTable struct {
 	EntryPointRVA    uint32
 	EntryPointOffset int64 // File offset of AddressOfEntryPoint field
 	ImageBase        uint64
+	SizeOfHeaders    uint32
 	LFANew           int64
 	Sections         []PESectionInfo
 	DLLs             []PEImportDLL
@@ -102,6 +103,10 @@ type PERichHeader struct {
 
 // RVAToFileOffset translates a PE Relative Virtual Address (RVA) to a raw file offset using section headers.
 func (t *PEImportTable) RVAToFileOffset(rva uint64, fileSize int64) (int64, bool) {
+	if rva == 0 || fileSize <= 0 {
+		return 0, false
+	}
+	uFileSize := uint64(fileSize)
 	for _, s := range t.Sections {
 		span := uint64(s.VirtualSize)
 		if uint64(s.RawSize) > span {
@@ -116,15 +121,19 @@ func (t *PEImportTable) RVAToFileOffset(rva uint64, fileSize int64) (int64, bool
 			if delta >= uint64(s.RawSize) {
 				return 0, false
 			}
-			off := uint64(s.RawOffset) + delta
-			if off > uint64(fileSize) {
+			rawOff := uint64(s.RawOffset)
+			if rawOff >= uFileSize || delta >= uFileSize-rawOff {
 				return 0, false
 			}
-			return int64(off), true
+			return int64(rawOff + delta), true
 		}
 	}
-	// Fallback: RVA inside PE headers before first section
-	if rva < uint64(fileSize) && rva < 0x1000 {
+	// Fallback: RVA inside PE headers (bounded by SizeOfHeaders when present, else 0x1000)
+	hdrLimit := uint64(t.SizeOfHeaders)
+	if hdrLimit == 0 {
+		hdrLimit = 0x1000
+	}
+	if rva < hdrLimit && rva < uFileSize {
 		return int64(rva), true
 	}
 	return 0, false
@@ -186,6 +195,10 @@ func ParsePEImports(r io.ReaderAt, size int64) (*PEImportTable, error) {
 		EntryPointRVA:    binary.LittleEndian.Uint32(opt[16:20]),
 		EntryPointOffset: optOff + 16,
 		LFANew:           lfanew,
+	}
+
+	if len(opt) >= 64 {
+		tbl.SizeOfHeaders = binary.LittleEndian.Uint32(opt[60:64])
 	}
 
 	var dirBase int
@@ -503,10 +516,11 @@ func parseExports(r io.ReaderAt, size int64, tbl *PEImportTable, dirRVA uint32) 
 		return
 	}
 
-	limit := int(numNames)
-	if limit > maxPEExports {
-		limit = maxPEExports
+	limitU := numNames
+	if limitU > maxPEExports {
+		limitU = maxPEExports
 	}
+	limit := int(limitU)
 	var u32Buf [4]byte
 	var u16Buf [2]byte
 	for i := 0; i < limit; i++ {
@@ -574,60 +588,70 @@ func ParsePERichHeader(r io.ReaderAt, size int64) (*PERichHeader, error) {
 		return nil, err
 	}
 
-	richIdx := bytes.Index(stub, []byte{'R', 'i', 'c', 'h'})
-	if richIdx < 16 || richIdx+8 > len(stub) {
-		return &PERichHeader{Found: false}, nil
-	}
-	xorKey := binary.LittleEndian.Uint32(stub[richIdx+4 : richIdx+8])
-
-	// Scan backward in 4-byte aligned steps from richIdx for XOR-encoded "DanS" (0x536E6144)
+	// Search backward for "Rich" markers (using LastIndex) in case the DOS stub text contains "Rich".
 	const dansMagic uint32 = 0x536E6144
-	dansIdx := -1
-	for i := richIdx - 4; i >= 0; i -= 4 {
-		if i+4 > len(stub) {
+	searchEnd := len(stub)
+	for searchEnd >= 24 {
+		richIdx := bytes.LastIndex(stub[:searchEnd], []byte{'R', 'i', 'c', 'h'})
+		if richIdx < 16 {
+			return &PERichHeader{Found: false}, nil
+		}
+		if richIdx+8 > len(stub) {
+			searchEnd = richIdx
 			continue
 		}
-		w := binary.LittleEndian.Uint32(stub[i:i+4]) ^ xorKey
-		if w == dansMagic {
-			dansIdx = i
-			break
-		}
-	}
-	if dansIdx < 0 || richIdx-dansIdx < 16 {
-		return &PERichHeader{Found: false}, nil
-	}
+		xorKey := binary.LittleEndian.Uint32(stub[richIdx+4 : richIdx+8])
 
-	// Verify 3 zero padding DWORDs immediately after DanS
-	for pad := 1; pad <= 3; pad++ {
-		off := dansIdx + pad*4
-		if off+4 > richIdx {
-			return &PERichHeader{Found: false}, nil
+		// Scan backward in 4-byte aligned steps from richIdx for XOR-encoded "DanS" (0x536E6144)
+		dansIdx := -1
+		for i := richIdx - 4; i >= 0; i -= 4 {
+			w := binary.LittleEndian.Uint32(stub[i:i+4]) ^ xorKey
+			if w == dansMagic {
+				dansIdx = i
+				break
+			}
 		}
-		if (binary.LittleEndian.Uint32(stub[off:off+4]) ^ xorKey) != 0 {
-			return &PERichHeader{Found: false}, nil
+		if dansIdx < 0 || richIdx-dansIdx < 16 || (richIdx-(dansIdx+16))%8 != 0 {
+			searchEnd = richIdx
+			continue
 		}
-	}
 
-	rh := &PERichHeader{
-		Found:      true,
-		DanSOffset: 0x40 + int64(dansIdx),
-		RichOffset: 0x40 + int64(richIdx),
-		XORKey:     xorKey,
-	}
+		// Verify 3 zero padding DWORDs immediately after DanS
+		padOK := true
+		for pad := 1; pad <= 3; pad++ {
+			off := dansIdx + pad*4
+			if off+4 > richIdx || (binary.LittleEndian.Uint32(stub[off:off+4])^xorKey) != 0 {
+				padOK = false
+				break
+			}
+		}
+		if !padOK {
+			searchEnd = richIdx
+			continue
+		}
 
-	for off := dansIdx + 16; off+8 <= richIdx && len(rh.Entries) < maxPERichEntries; off += 8 {
-		compID := binary.LittleEndian.Uint32(stub[off:off+4]) ^ xorKey
-		count := binary.LittleEndian.Uint32(stub[off+4:off+8]) ^ xorKey
-		buildID := uint16(compID & 0xFFFF)
-		prodID := uint16(compID >> 16)
-		rh.Entries = append(rh.Entries, PERichEntry{
-			ProdID:      prodID,
-			BuildID:     buildID,
-			Count:       count,
-			ProductName: lookupRichProductName(prodID),
-		})
+		rh := &PERichHeader{
+			Found:      true,
+			DanSOffset: 0x40 + int64(dansIdx),
+			RichOffset: 0x40 + int64(richIdx),
+			XORKey:     xorKey,
+		}
+
+		for off := dansIdx + 16; off+8 <= richIdx && len(rh.Entries) < maxPERichEntries; off += 8 {
+			compID := binary.LittleEndian.Uint32(stub[off:off+4]) ^ xorKey
+			count := binary.LittleEndian.Uint32(stub[off+4:off+8]) ^ xorKey
+			buildID := uint16(compID & 0xFFFF)
+			prodID := uint16(compID >> 16)
+			rh.Entries = append(rh.Entries, PERichEntry{
+				ProdID:      prodID,
+				BuildID:     buildID,
+				Count:       count,
+				ProductName: lookupRichProductName(prodID),
+			})
+		}
+		return rh, nil
 	}
-	return rh, nil
+	return &PERichHeader{Found: false}, nil
 }
 
 func lookupRichProductName(prodID uint16) string {

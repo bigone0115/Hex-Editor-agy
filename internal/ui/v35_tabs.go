@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"image"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,11 +24,13 @@ import (
 )
 
 const (
-	maxCarveResultRow  = 256
-	maxEntropySpanRow  = 64
-	maxPEFindingRow    = 256
-	maxPEHeurRow       = 64
-	carveAsyncMinBytes = 256 * 1024
+	maxCarveResultRow     = 256
+	maxEntropySpanRow     = 64
+	maxPEFindingRow       = 256
+	maxPEHeurRow          = 64
+	carveAsyncMinBytes    = 256 * 1024
+	defaultCarveStatusMsg = "[카빙 스캔 실행]을 눌러 임베디드 파일(ZIP/GZIP/ZLIB/PNG/JPEG/GIF/PDF/SQLite/EVTX/ELF/PE/BMP/SquashFS/7z/RAR/XZ/LZMA) 및 고엔트로피 구간을 탐색하세요."
+	defaultPEStatusMsg    = "[PE 정적 분석 실행]을 눌러 Import/Delay-Load/Rich Header·패커 휴리스틱·MITRE ATT&CK 매핑을 수행하세요 (정적 분석 전용)."
 )
 
 type peFindingFlatRow struct {
@@ -47,50 +51,169 @@ type V35TabsState struct {
 	mu sync.Mutex
 
 	// --- Tab 9: Embedded File Carving & Recursive Extraction ---
-	carveGen          atomic.Uint64
-	carveBusy         bool
-	carveBuf          *buffer.BinaryBuffer
-	carveRev          uint64
-	carveReport       carve.Report
-	carveFlat         []carve.Result
-	carvePendingSpans bool
-	carveSelected     int
-	carveStatusMsg    string
-	carveList         widget.List
-	carveClicks       [maxCarveResultRow]widget.Clickable
-	carveEntList      widget.List
-	carveEntClicks    [maxEntropySpanRow]widget.Clickable
-	btnCarveScan      widget.Clickable
-	btnCarveOpenTab   widget.Clickable
-	btnCarveExportOne widget.Clickable
-	btnCarveExportAll widget.Clickable
+	carveGen            atomic.Uint64
+	carveCancel         context.CancelFunc
+	carveProgress       int
+	carveBusy           bool
+	carveBusyBuf        *buffer.BinaryBuffer
+	carveBuf            *buffer.BinaryBuffer
+	carveRev            uint64
+	carveReport         carve.Report
+	carveFlat           []carve.Result
+	carvePendingSpans   bool
+	carveSelected       int
+	carveStatusMsg      string
+	carveList           widget.List
+	carveClicks         VirtualClickPool
+	carveEntList        widget.List
+	carveEntClicks      VirtualClickPool
+	btnCarveScan        widget.Clickable
+	btnCarveCancel      widget.Clickable
+	btnCarveOpenTab     widget.Clickable
+	btnCarveExportOne   widget.Clickable
+	btnCarveExportAll   widget.Clickable
+	btnCarveBookmarkAll widget.Clickable
 
 	// --- Tab 10: PE Suspicious Behavior Analysis & MITRE ATT&CK Mapping ---
 	peGen          atomic.Uint64
+	peCancel       context.CancelFunc
+	peProgress     int
 	peBusy         bool
+	peBusyBuf      *buffer.BinaryBuffer
 	peBuf          *buffer.BinaryBuffer
 	peRev          uint64
 	peReport       *peanalysis.Report
 	peFlatRows     []peFindingFlatRow
 	peStatusMsg    string
 	btnPEScan      widget.Clickable
+	btnPECancel    widget.Clickable
 	btnPECopyJSON  widget.Clickable
 	peFindingsList widget.List
 	peHeurList     widget.List
-	peRowClicks    [maxPEFindingRow]widget.Clickable
-	peHeurClicks   [maxPEHeurRow]widget.Clickable
+	peRowClicks    VirtualClickPool
+	peHeurClicks   VirtualClickPool
 	peRichClick    widget.Clickable
 }
 
 func (st *V35TabsState) init() {
 	st.carveSelected = -1
-	st.carveStatusMsg = "[카빙 스캔 실행]을 눌러 임베디드 파일(ZIP/GZIP/ZLIB/PNG/JPEG/GIF/PDF/SQLite/EVTX/ELF/PE/BMP/SquashFS/7z/RAR/XZ/LZMA) 및 고엔트로피 구간을 탐색하세요."
+	st.carveStatusMsg = defaultCarveStatusMsg
 	st.carveList.Axis = layout.Vertical
 	st.carveEntList.Axis = layout.Vertical
 
-	st.peStatusMsg = "[PE 정적 분석 실행]을 눌러 Import/Delay-Load/Rich Header·패커 휴리스틱·MITRE ATT&CK 매핑을 수행하세요 (정적 분석 전용)."
+	st.peStatusMsg = defaultPEStatusMsg
 	st.peFindingsList.Axis = layout.Vertical
 	st.peHeurList.Axis = layout.Vertical
+}
+
+func (st *V35TabsState) reset() {
+	st.carveGen.Add(1)
+	st.peGen.Add(1)
+	st.mu.Lock()
+	cCancel := st.carveCancel
+	pCancel := st.peCancel
+	st.carveCancel = nil
+	st.carveProgress = 0
+	st.carveBusy = false
+	st.carveBusyBuf = nil
+	st.carveBuf = nil
+	st.carveRev = 0
+	st.carveReport = carve.Report{}
+	st.carveFlat = nil
+	st.carvePendingSpans = false
+	st.carveSelected = -1
+	st.carveStatusMsg = defaultCarveStatusMsg
+
+	st.peCancel = nil
+	st.peProgress = 0
+	st.peBusy = false
+	st.peBusyBuf = nil
+	st.peBuf = nil
+	st.peRev = 0
+	st.peReport = nil
+	st.peFlatRows = nil
+	st.peStatusMsg = defaultPEStatusMsg
+	st.mu.Unlock()
+	if cCancel != nil {
+		cCancel()
+	}
+	if pCancel != nil {
+		pCancel()
+	}
+}
+
+func (st *V35TabsState) cancelIfBuffer(target *buffer.BinaryBuffer) {
+	st.mu.Lock()
+	var cCancel, pCancel context.CancelFunc
+	if st.carveBusyBuf == target {
+		st.carveGen.Add(1)
+		cCancel = st.carveCancel
+		st.carveCancel = nil
+		st.carveBusy = false
+		st.carveBusyBuf = nil
+		st.carveProgress = 0
+	}
+	if st.peBusyBuf == target {
+		st.peGen.Add(1)
+		pCancel = st.peCancel
+		st.peCancel = nil
+		st.peBusy = false
+		st.peBusyBuf = nil
+		st.peProgress = 0
+	}
+	st.mu.Unlock()
+	if cCancel != nil {
+		cCancel()
+	}
+	if pCancel != nil {
+		pCancel()
+	}
+}
+
+// CancelCarveScan cooperatively cancels any active streaming file carving scan.
+func (ps *PanelsState) CancelCarveScan() {
+	st := &ps.V35
+	st.carveGen.Add(1)
+	st.mu.Lock()
+	cancelFn := st.carveCancel
+	st.carveCancel = nil
+	wasBusy := st.carveBusy
+	st.carveBusy = false
+	st.carveBusyBuf = nil
+	st.carveProgress = 0
+	if wasBusy {
+		st.carveStatusMsg = "사용자에 의해 카빙 스캔이 취소되었습니다."
+	}
+	st.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if wasBusy && ps.Hooks.Invalidate != nil {
+		ps.Hooks.Invalidate()
+	}
+}
+
+// CancelPEAnalysis cooperatively cancels any active streaming PE static analysis.
+func (ps *PanelsState) CancelPEAnalysis() {
+	st := &ps.V35
+	st.peGen.Add(1)
+	st.mu.Lock()
+	cancelFn := st.peCancel
+	st.peCancel = nil
+	wasBusy := st.peBusy
+	st.peBusy = false
+	st.peBusyBuf = nil
+	st.peProgress = 0
+	if wasBusy {
+		st.peStatusMsg = "사용자에 의해 PE 정적 분석이 취소되었습니다."
+	}
+	st.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if wasBusy && ps.Hooks.Invalidate != nil {
+		ps.Hooks.Invalidate()
+	}
 }
 
 // GetCarveReportSnapshot returns a thread-safe snapshot of the latest carve report if it matches buf.
@@ -123,16 +246,24 @@ func (ps *PanelsState) applyCarveMinimapSpans(hc *HexCanvas, spans []carve.HighE
 		})
 	}
 	hc.EntropySpans = out
+	if hc.Buf != nil {
+		hc.entropySpansRev = hc.Buf.GetRevision()
+	}
 }
 
 func (ps *PanelsState) syncCarveMinimapOnUI(hc *HexCanvas) {
 	if hc == nil || hc.Buf == nil {
 		return
 	}
+	curRev := hc.Buf.GetRevision()
+	if len(hc.EntropySpans) > 0 && hc.entropySpansRev != 0 && hc.entropySpansRev != curRev {
+		hc.EntropySpans = nil
+		hc.entropySpansRev = 0
+	}
 	ps.V35.mu.Lock()
 	var spans []carve.HighEntropySpan
 	apply := false
-	if ps.V35.carvePendingSpans && ps.V35.carveBuf == hc.Buf && ps.V35.carveRev == hc.Buf.GetRevision() {
+	if ps.V35.carvePendingSpans && ps.V35.carveBuf == hc.Buf && ps.V35.carveRev == curRev {
 		spans = ps.V35.carveReport.HighEntropySpans
 		ps.V35.carvePendingSpans = false
 		apply = true
@@ -148,6 +279,13 @@ func (ps *PanelsState) startCarveScan(hc *HexCanvas) {
 		return
 	}
 	buf := hc.Buf
+	ps.V35.mu.Lock()
+	if ps.V35.carveBusy && ps.V35.carveBusyBuf == buf {
+		ps.V35.mu.Unlock()
+		return
+	}
+	ps.V35.mu.Unlock()
+
 	size := int64(buf.Len())
 	startRev := buf.GetRevision()
 	opts := ps.currentCarveOptions()
@@ -158,19 +296,22 @@ func (ps *PanelsState) startCarveScan(hc *HexCanvas) {
 		flat := carve.FlattenResults(rep.Results)
 		applied := false
 		ps.V35.mu.Lock()
-		if ps.V35.carveGen.Load() == gen && buf.GetRevision() == startRev {
-			ps.V35.carveBuf = buf
-			ps.V35.carveRev = startRev
-			ps.V35.carveReport = rep
-			ps.V35.carveFlat = flat
-			ps.V35.carvePendingSpans = false
-			ps.V35.carveSelected = -1
-			if len(flat) > 0 {
-				ps.V35.carveSelected = 0
-			}
+		if ps.V35.carveGen.Load() == gen {
 			ps.V35.carveBusy = false
-			ps.V35.carveStatusMsg = formatCarveSummary(rep, len(flat))
-			applied = true
+			ps.V35.carveBusyBuf = nil
+			if buf.GetRevision() == startRev {
+				ps.V35.carveBuf = buf
+				ps.V35.carveRev = startRev
+				ps.V35.carveReport = rep
+				ps.V35.carveFlat = flat
+				ps.V35.carvePendingSpans = false
+				ps.V35.carveSelected = -1
+				if len(flat) > 0 {
+					ps.V35.carveSelected = 0
+				}
+				ps.V35.carveStatusMsg = formatCarveSummary(rep, len(flat))
+				applied = true
+			}
 		}
 		ps.V35.mu.Unlock()
 		if applied {
@@ -179,35 +320,66 @@ func (ps *PanelsState) startCarveScan(hc *HexCanvas) {
 		return
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	ps.V35.mu.Lock()
+	prevCancel := ps.V35.carveCancel
+	ps.V35.carveCancel = cancel
+	ps.V35.carveProgress = 0
 	ps.V35.carveBusy = true
-	ps.V35.carveStatusMsg = "[분석 중...] 대용량 바이너리 스트리밍 카빙 및 재귀 스캔 진행 중..."
+	ps.V35.carveBusyBuf = buf
+	ps.V35.carveStatusMsg = "[분석 중 0%] 대용량 바이너리 스트리밍 카빙 및 재귀 스캔 진행 중..."
 	ps.V35.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 
-	go func(myGen uint64, targetBuf *buffer.BinaryBuffer, rev uint64, sz int64, o carve.Options) {
-		rep := carve.Scan(targetBuf, sz, o)
+	go func(myGen uint64, runCtx context.Context, runCancel context.CancelFunc, targetBuf *buffer.BinaryBuffer, rev uint64, sz int64, o carve.Options) {
+		defer runCancel()
+		pr := newProgressReaderAt(runCtx, targetBuf, sz, 0, 99, func(pct int) {
+			ps.V35.mu.Lock()
+			if ps.V35.carveGen.Load() == myGen {
+				ps.V35.carveProgress = pct
+				ps.V35.carveStatusMsg = fmt.Sprintf("[분석 중 %d%%] 대용량 바이너리 스트리밍 카빙 및 재귀 스캔 진행 중...", pct)
+			}
+			ps.V35.mu.Unlock()
+			if ps.Hooks.Invalidate != nil {
+				ps.Hooks.Invalidate()
+			}
+		})
+		rep := carve.Scan(pr, sz, o)
 		flat := carve.FlattenResults(rep.Results)
 
 		ps.V35.mu.Lock()
-		if ps.V35.carveGen.Load() == myGen && targetBuf.GetRevision() == rev {
-			ps.V35.carveBuf = targetBuf
-			ps.V35.carveRev = rev
-			ps.V35.carveReport = rep
-			ps.V35.carveFlat = flat
-			ps.V35.carvePendingSpans = true
-			ps.V35.carveSelected = -1
-			if len(flat) > 0 {
-				ps.V35.carveSelected = 0
-			}
+		if ps.V35.carveGen.Load() == myGen {
 			ps.V35.carveBusy = false
-			ps.V35.carveStatusMsg = formatCarveSummary(rep, len(flat))
+			ps.V35.carveBusyBuf = nil
+			ps.V35.carveCancel = nil
+			if runCtx.Err() != nil {
+				ps.V35.carveProgress = 0
+				ps.V35.carveStatusMsg = "사용자에 의해 카빙 스캔이 취소되었습니다."
+			} else if targetBuf.GetRevision() == rev {
+				ps.V35.carveProgress = 100
+				ps.V35.carveBuf = targetBuf
+				ps.V35.carveRev = rev
+				ps.V35.carveReport = rep
+				ps.V35.carveFlat = flat
+				ps.V35.carvePendingSpans = true
+				ps.V35.carveSelected = -1
+				if len(flat) > 0 {
+					ps.V35.carveSelected = 0
+				}
+				ps.V35.carveStatusMsg = formatCarveSummary(rep, len(flat))
+			} else {
+				ps.V35.carveProgress = 0
+				ps.V35.carveStatusMsg = "버퍼가 변경되어 진행 중이던 카빙 스캔이 취소되었습니다. 다시 실행해 주세요."
+			}
 		}
 		ps.V35.mu.Unlock()
 
 		if ps.Hooks.Invalidate != nil {
 			ps.Hooks.Invalidate()
 		}
-	}(gen, buf, startRev, size, opts)
+	}(gen, ctx, cancel, buf, startRev, size, opts)
 }
 
 func formatCarveSummary(rep carve.Report, flatCount int) string {
@@ -230,10 +402,14 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 	if st.btnCarveScan.Clicked(gtx) && hc != nil && hc.Buf != nil {
 		ps.startCarveScan(hc)
 	}
+	if st.btnCarveCancel.Clicked(gtx) {
+		ps.CancelCarveScan()
+	}
 	ps.syncCarveMinimapOnUI(hc)
 
 	st.mu.Lock()
-	busy := st.carveBusy
+	busyForTab := st.carveBusy && hc != nil && st.carveBusyBuf == hc.Buf
+	carvePct := st.carveProgress
 	flat := st.carveFlat
 	rep := st.carveReport
 	selIdx := st.carveSelected
@@ -241,10 +417,27 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 	matchedBuf := hc != nil && hc.Buf != nil && st.carveBuf == hc.Buf && st.carveRev == hc.Buf.GetRevision()
 	st.mu.Unlock()
 
-	if !matchedBuf && !busy {
+	if !matchedBuf {
 		flat = nil
 		rep = carve.Report{}
 		selIdx = -1
+		if !busyForTab {
+			statusMsg = defaultCarveStatusMsg
+		}
+	}
+
+	// Process row clicks before computing selectedItem so highlight & toolbar buttons update in the same frame.
+	carveRowCount := len(flat)
+	st.carveClicks.BeginFrame()
+	if i, ok := st.carveClicks.Clicked(gtx, carveRowCount); ok {
+		selIdx = i
+		st.mu.Lock()
+		st.carveSelected = i
+		st.mu.Unlock()
+		it := flat[i]
+		if hc != nil && hc.Buf != nil && it.RootLength > 0 {
+			hc.SetHighlight(int(it.RootOffset), int(it.RootLength), 0xFFE5A93C, hc.VisRows())
+		}
 	}
 
 	var selectedItem *carve.Result
@@ -302,29 +495,70 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 
 	if st.btnCarveExportAll.Clicked(gtx) && len(flat) > 0 && hc != nil && hc.Buf != nil && ps.Hooks.BrowseFolderAsync != nil {
 		buf := hc.Buf
+		startRev := buf.GetRevision()
 		sz := int64(buf.Len())
 		opts := ps.currentCarveOptions()
 		repSnap := rep
 		ps.Hooks.BrowseFolderAsync("AGY-HEX — 전체 카빙 결과 추출 폴더 선택", func(dirPath string) {
-			cnt, err := carve.ExtractAllToDir(buf, sz, repSnap, dirPath, opts)
-			var msg string
-			if err != nil {
-				msg = fmt.Sprintf("전체 추출 부분 완료 (%d건): %v", cnt, err)
-			} else {
-				msg = fmt.Sprintf("전체 추출 완료: %d개 파일을 %s 에 원자적으로 저장했습니다.", cnt, dirPath)
+			if buf.IsClosed() || buf.GetRevision() != startRev {
+				msg := "추출 중단: 폴더 선택 중 대상 버퍼가 변경되거나 닫혔습니다."
+				st.mu.Lock()
+				st.carveStatusMsg = msg
+				st.mu.Unlock()
+				if ps.Hooks.SetStatus != nil {
+					ps.Hooks.SetStatus(msg)
+				}
+				return
 			}
 			st.mu.Lock()
-			st.carveStatusMsg = msg
+			st.carveStatusMsg = "[추출 중...] 카빙된 파일들을 폴더에 원자적으로 저장하는 중..."
 			st.mu.Unlock()
-			if ps.Hooks.SetStatus != nil {
-				ps.Hooks.SetStatus(msg)
-			}
+			go func() {
+				cnt, err := carve.ExtractAllToDir(buf, sz, repSnap, dirPath, opts)
+				var msg string
+				if err != nil {
+					msg = fmt.Sprintf("전체 추출 부분 완료 (%d건): %v", cnt, err)
+				} else {
+					msg = fmt.Sprintf("전체 추출 완료: %d개 파일을 %s 에 원자적으로 저장했습니다.", cnt, dirPath)
+				}
+				st.mu.Lock()
+				st.carveStatusMsg = msg
+				st.mu.Unlock()
+				if ps.Hooks.Invalidate != nil {
+					ps.Hooks.Invalidate()
+				}
+			}()
 		})
 	}
 
+	if st.btnCarveBookmarkAll.Clicked(gtx) && len(flat) > 0 && hc != nil && hc.Buf != nil {
+		items := make([]buffer.Bookmark, 0, len(flat))
+		for _, it := range flat {
+			if it.RootLength <= 0 {
+				continue
+			}
+			items = append(items, buffer.Bookmark{
+				Offset:  int(it.RootOffset),
+				Length:  int(it.RootLength),
+				Label:   fmt.Sprintf("[Carve] %s @0x%X", it.Format, it.Offset),
+				Color:   0xFFE5A93C,
+				Comment: it.Reason,
+			})
+		}
+		added, skipped := addBatchBookmarks(hc.Buf, items)
+		msg := fmt.Sprintf("카빙 일괄 북마크: %d건 추가 (중복/상한 제외 %d건)", added, skipped)
+		st.mu.Lock()
+		st.carveStatusMsg = msg
+		st.mu.Unlock()
+		statusMsg = msg
+		if ps.Hooks.SetStatus != nil {
+			ps.Hooks.SetStatus(msg)
+		}
+	}
+
 	scanLbl := "카빙 스캔 실행 (Carve)"
-	if busy {
-		scanLbl = "[분석 중...]"
+	if busyForTab {
+		scanLbl = fmt.Sprintf("[카빙 %d%%]", carvePct)
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -333,7 +567,15 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 			return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx C) D {
-						return DrawInstrumentButton(gtx, th, &st.btnCarveScan, scanLbl, true, busy)
+						return DrawInstrumentButton(gtx, th, &st.btnCarveScan, scanLbl, true, busyForTab)
+					}),
+					layout.Rigid(func(gtx C) D {
+						if !busyForTab {
+							return D{}
+						}
+						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+							return DrawInstrumentButton(gtx, th, &st.btnCarveCancel, "취소", false, false)
+						})
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx C) D {
@@ -356,10 +598,18 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 						}
 						return DrawInstrumentButton(gtx, th, &st.btnCarveExportAll, "전체 추출 (폴더 선택)", false, false)
 					}),
+					layout.Rigid(func(gtx C) D {
+						if len(flat) == 0 {
+							return D{}
+						}
+						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+							return DrawInstrumentButton(gtx, th, &st.btnCarveBookmarkAll, "일괄 북마크", false, false)
+						})
+					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 					layout.Flexed(1, func(gtx C) D {
 						col := p.SignalAmber
-						if busy {
+						if busyForTab {
 							col = p.DiagTeal
 						}
 						return DrawLabel(gtx, th, statusMsg, unit.Sp(10.5), col, false)
@@ -375,33 +625,24 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 					if len(flat) == 0 {
 						return layout.Inset{Top: unit.Dp(12), Left: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 							emptyMsg := "카빙 결과가 없습니다. [카빙 스캔 실행]을 눌러 임베디드 파일을 탐색하세요."
-							if busy {
+							if busyForTab {
 								emptyMsg = "[분석 중...] 스트리밍 시그니처 스캔 및 재귀 컨테이너 분석 중입니다..."
 							}
 							return DrawLabel(gtx, th, emptyMsg, unit.Sp(11), p.TextSilver, false)
 						})
 					}
-					count := len(flat)
-					if count > maxCarveResultRow {
-						count = maxCarveResultRow
-					}
-					return st.carveList.Layout(gtx, count, func(gtx C, i int) D {
+					return st.carveList.Layout(gtx, carveRowCount, func(gtx C, i int) D {
 						it := flat[i]
-						if st.carveClicks[i].Clicked(gtx) {
-							st.mu.Lock()
-							st.carveSelected = i
-							st.mu.Unlock()
-							if hc != nil && hc.Buf != nil && it.RootLength > 0 {
-								hc.SetHighlight(int(it.RootOffset), int(it.RootLength), 0xFFE5A93C, 18)
-							}
-						}
-						return st.carveClicks[i].Layout(gtx, func(gtx C) D {
+						clk := st.carveClicks.Get(i)
+						return clk.Layout(gtx, func(gtx C) D {
 							pointer.CursorPointer.Add(gtx.Ops)
 							rowH := gtx.Dp(unit.Dp(22))
 							w := gtx.Constraints.Max.X
 							bg := p.BilletPanel
 							if i == selIdx {
 								bg = ARGB(0xFF283447)
+							} else if clk.Hovered() {
+								bg = ARGB(0xFF222832)
 							} else if i%2 == 1 {
 								bg = ARGB(0xFF171A1F)
 							}
@@ -427,19 +668,27 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 							layout.Inset{Top: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 									layout.Rigid(func(gtx C) D {
-										gtx.Constraints.Min.X = gtx.Dp(unit.Dp(120))
+										cw := gtx.Dp(unit.Dp(120))
+										gtx.Constraints.Min.X = cw
+										gtx.Constraints.Max.X = cw
 										return DrawMonoLabel(gtx, th, prefix+it.Format, unit.Sp(10.5), p.SignalAmber, true)
 									}),
 									layout.Rigid(func(gtx C) D {
-										gtx.Constraints.Min.X = gtx.Dp(unit.Dp(82))
+										cw := gtx.Dp(unit.Dp(86))
+										gtx.Constraints.Min.X = cw
+										gtx.Constraints.Max.X = cw
 										return DrawMonoLabel(gtx, th, fmt.Sprintf("0x%08X", it.Offset), unit.Sp(10.5), p.LogicBlue, false)
 									}),
 									layout.Rigid(func(gtx C) D {
-										gtx.Constraints.Min.X = gtx.Dp(unit.Dp(108))
+										cw := gtx.Dp(unit.Dp(112))
+										gtx.Constraints.Min.X = cw
+										gtx.Constraints.Max.X = cw
 										return DrawMonoLabel(gtx, th, lenStr, unit.Sp(10.5), p.TextAlabaster, false)
 									}),
 									layout.Rigid(func(gtx C) D {
-										gtx.Constraints.Min.X = gtx.Dp(unit.Dp(48))
+										cw := gtx.Dp(unit.Dp(48))
+										gtx.Constraints.Min.X = cw
+										gtx.Constraints.Max.X = cw
 										return DrawMonoLabel(gtx, th, fmt.Sprintf("%d%%", it.Confidence), unit.Sp(10.5), confCol, true)
 									}),
 									layout.Flexed(1, func(gtx C) D {
@@ -466,21 +715,21 @@ func (ps *PanelsState) layoutCarveTab(gtx C, th *WorkstationTheme, hc *HexCanvas
 									return DrawLabel(gtx, th, "4KB 이상 고엔트로피(>7.5) 구간 없음", unit.Sp(10), p.TextMuted, false)
 								})
 							}
-							nSp := len(rep.HighEntropySpans)
-							if nSp > maxEntropySpanRow {
-								nSp = maxEntropySpanRow
-							}
-							return st.carveEntList.Layout(gtx, nSp, func(gtx C, i int) D {
+							st.carveEntClicks.BeginFrame()
+							return st.carveEntList.Layout(gtx, len(rep.HighEntropySpans), func(gtx C, i int) D {
 								sp := rep.HighEntropySpans[i]
-								if st.carveEntClicks[i].Clicked(gtx) && hc != nil && hc.Buf != nil {
-									hc.SetHighlight(int(sp.Offset), int(sp.Length), 0xFFE05263, 18)
+								clk := st.carveEntClicks.Get(i)
+								if clk.Clicked(gtx) && hc != nil && hc.Buf != nil {
+									hc.SetHighlight(int(sp.Offset), int(sp.Length), 0xFFE05263, hc.VisRows())
 								}
-								return st.carveEntClicks[i].Layout(gtx, func(gtx C) D {
+								return clk.Layout(gtx, func(gtx C) D {
 									pointer.CursorPointer.Add(gtx.Ops)
 									rowH := gtx.Dp(unit.Dp(21))
 									w := gtx.Constraints.Max.X
 									bg := p.BilletPanel
-									if i%2 == 1 {
+									if clk.Hovered() {
+										bg = ARGB(0xFF222832)
+									} else if i%2 == 1 {
 										bg = ARGB(0xFF171A1F)
 									}
 									FillRect(gtx, image.Pt(w, rowH), bg)
@@ -561,7 +810,7 @@ func (ps *PanelsState) resolvePERulesPath() string {
 	}
 	candidates = append(candidates, filepath.Join("configs", "pe_capabilities.json"))
 	for _, cand := range candidates {
-		if _, err := peanalysis.LoadRules(cand); err == nil {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
 			return cand
 		}
 	}
@@ -589,6 +838,13 @@ func (ps *PanelsState) startPEAnalysis(hc *HexCanvas) {
 		return
 	}
 	buf := hc.Buf
+	ps.V35.mu.Lock()
+	if ps.V35.peBusy && ps.V35.peBusyBuf == buf {
+		ps.V35.mu.Unlock()
+		return
+	}
+	ps.V35.mu.Unlock()
+
 	size := int64(buf.Len())
 	startRev := buf.GetRevision()
 	rulesPath := ps.resolvePERulesPath()
@@ -596,6 +852,7 @@ func (ps *PanelsState) startPEAnalysis(hc *HexCanvas) {
 	if err != nil {
 		ps.V35.mu.Lock()
 		ps.V35.peBusy = false
+		ps.V35.peBusyBuf = nil
 		ps.V35.peStatusMsg = "규칙 파일 로드 실패: " + err.Error()
 		ps.V35.mu.Unlock()
 		return
@@ -605,53 +862,85 @@ func (ps *PanelsState) startPEAnalysis(hc *HexCanvas) {
 	if size <= carveAsyncMinBytes {
 		rep, aerr := peanalysis.Analyze(buf, size, rules)
 		ps.V35.mu.Lock()
-		if ps.V35.peGen.Load() == gen && buf.GetRevision() == startRev {
+		if ps.V35.peGen.Load() == gen {
 			ps.V35.peBusy = false
-			if aerr != nil {
+			ps.V35.peBusyBuf = nil
+			if buf.GetRevision() == startRev {
 				ps.V35.peBuf = buf
 				ps.V35.peRev = startRev
-				ps.V35.peReport = nil
-				ps.V35.peFlatRows = nil
-				ps.V35.peStatusMsg = "PE 정적 분석 불가: " + aerr.Error()
-			} else {
-				ps.V35.peBuf = buf
-				ps.V35.peRev = startRev
-				ps.V35.peReport = rep
-				ps.V35.peFlatRows = flattenPEFindings(rep)
-				ps.V35.peStatusMsg = formatPESummary(rep)
+				if aerr != nil {
+					ps.V35.peReport = nil
+					ps.V35.peFlatRows = nil
+					ps.V35.peStatusMsg = "PE 정적 분석 불가: " + aerr.Error()
+				} else {
+					ps.V35.peReport = rep
+					ps.V35.peFlatRows = flattenPEFindings(rep)
+					ps.V35.peStatusMsg = formatPESummary(rep)
+				}
 			}
 		}
 		ps.V35.mu.Unlock()
 		return
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	ps.V35.mu.Lock()
+	prevCancel := ps.V35.peCancel
+	ps.V35.peCancel = cancel
+	ps.V35.peProgress = 0
 	ps.V35.peBusy = true
-	ps.V35.peStatusMsg = "[분석 중...] 대용량 PE Import/Rich Header/ATT&CK 정적 분석 진행 중..."
+	ps.V35.peBusyBuf = buf
+	ps.V35.peStatusMsg = "[분석 중 0%] 대용량 PE Import/Rich Header/ATT&CK 정적 분석 진행 중..."
 	ps.V35.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 
-	go func(myGen uint64, targetBuf *buffer.BinaryBuffer, rev uint64, sz int64, rls []peanalysis.CapabilityRule) {
-		rep, aerr := peanalysis.Analyze(targetBuf, sz, rls)
+	go func(myGen uint64, runCtx context.Context, runCancel context.CancelFunc, targetBuf *buffer.BinaryBuffer, rev uint64, sz int64, rls []peanalysis.CapabilityRule) {
+		defer runCancel()
+		pr := newProgressReaderAt(runCtx, targetBuf, sz, 0, 99, func(pct int) {
+			ps.V35.mu.Lock()
+			if ps.V35.peGen.Load() == myGen {
+				ps.V35.peProgress = pct
+				ps.V35.peStatusMsg = fmt.Sprintf("[분석 중 %d%%] 대용량 PE Import/Rich Header/ATT&CK 정적 분석 진행 중...", pct)
+			}
+			ps.V35.mu.Unlock()
+			if ps.Hooks.Invalidate != nil {
+				ps.Hooks.Invalidate()
+			}
+		})
+		rep, aerr := peanalysis.Analyze(pr, sz, rls)
 		ps.V35.mu.Lock()
-		if ps.V35.peGen.Load() == myGen && targetBuf.GetRevision() == rev {
+		if ps.V35.peGen.Load() == myGen {
 			ps.V35.peBusy = false
-			ps.V35.peBuf = targetBuf
-			ps.V35.peRev = rev
-			if aerr != nil {
-				ps.V35.peReport = nil
-				ps.V35.peFlatRows = nil
-				ps.V35.peStatusMsg = "PE 정적 분석 불가: " + aerr.Error()
+			ps.V35.peBusyBuf = nil
+			ps.V35.peCancel = nil
+			if runCtx.Err() != nil {
+				ps.V35.peProgress = 0
+				ps.V35.peStatusMsg = "사용자에 의해 PE 정적 분석이 취소되었습니다."
+			} else if targetBuf.GetRevision() == rev {
+				ps.V35.peProgress = 100
+				ps.V35.peBuf = targetBuf
+				ps.V35.peRev = rev
+				if aerr != nil {
+					ps.V35.peReport = nil
+					ps.V35.peFlatRows = nil
+					ps.V35.peStatusMsg = "PE 정적 분석 불가: " + aerr.Error()
+				} else {
+					ps.V35.peReport = rep
+					ps.V35.peFlatRows = flattenPEFindings(rep)
+					ps.V35.peStatusMsg = formatPESummary(rep)
+				}
 			} else {
-				ps.V35.peReport = rep
-				ps.V35.peFlatRows = flattenPEFindings(rep)
-				ps.V35.peStatusMsg = formatPESummary(rep)
+				ps.V35.peProgress = 0
+				ps.V35.peStatusMsg = "버퍼가 변경되어 진행 중이던 PE 정적 분석이 취소되었습니다. 다시 실행해 주세요."
 			}
 		}
 		ps.V35.mu.Unlock()
 		if ps.Hooks.Invalidate != nil {
 			ps.Hooks.Invalidate()
 		}
-	}(gen, buf, startRev, size, rules)
+	}(gen, ctx, cancel, buf, startRev, size, rules)
 }
 
 func peSeverityColor(sev string) (colIdx uint32) {
@@ -672,36 +961,50 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 	if st.btnPEScan.Clicked(gtx) && hc != nil && hc.Buf != nil {
 		ps.startPEAnalysis(hc)
 	}
+	if st.btnPECancel.Clicked(gtx) {
+		ps.CancelPEAnalysis()
+	}
 
 	st.mu.Lock()
-	busy := st.peBusy
+	busyForTab := st.peBusy && hc != nil && st.peBusyBuf == hc.Buf
+	pePct := st.peProgress
 	rep := st.peReport
 	flatRows := st.peFlatRows
 	statusMsg := st.peStatusMsg
 	matchedBuf := hc != nil && hc.Buf != nil && st.peBuf == hc.Buf && st.peRev == hc.Buf.GetRevision()
 	st.mu.Unlock()
 
-	if !matchedBuf && !busy {
+	if !matchedBuf {
 		rep = nil
 		flatRows = nil
+		if !busyForTab {
+			statusMsg = defaultPEStatusMsg
+		}
 	}
 
 	if st.btnPECopyJSON.Clicked(gtx) && rep != nil {
 		if raw, err := rep.ToJSON(); err == nil {
-			platform.SetClipboardText(string(raw))
-			msg := fmt.Sprintf("PE 분석 리포트 JSON (%d bytes)을 클립보드에 복사했습니다.", len(raw))
+			var msg string
+			if platform.SetClipboardText(string(raw)) {
+				msg = fmt.Sprintf("PE 분석 리포트 JSON (%d bytes)을 클립보드에 복사했습니다.", len(raw))
+			} else {
+				msg = "클립보드 복사 실패: 다른 프로그램이 클립보드를 사용 중일 수 있습니다."
+			}
 			st.mu.Lock()
 			st.peStatusMsg = msg
 			st.mu.Unlock()
+			statusMsg = msg
 			if ps.Hooks.SetStatus != nil {
 				ps.Hooks.SetStatus(msg)
 			}
+		} else {
+			statusMsg = "JSON 직렬화 실패: " + err.Error()
 		}
 	}
 
 	scanLbl := "PE 정적 분석 실행 (ATT&CK)"
-	if busy {
-		scanLbl = "[분석 중...]"
+	if busyForTab {
+		scanLbl = fmt.Sprintf("[분석 %d%%]", pePct)
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -710,7 +1013,15 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 			return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx C) D {
-						return DrawInstrumentButton(gtx, th, &st.btnPEScan, scanLbl, true, busy)
+						return DrawInstrumentButton(gtx, th, &st.btnPEScan, scanLbl, true, busyForTab)
+					}),
+					layout.Rigid(func(gtx C) D {
+						if !busyForTab {
+							return D{}
+						}
+						return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+							return DrawInstrumentButton(gtx, th, &st.btnPECancel, "취소", false, false)
+						})
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx C) D {
@@ -722,7 +1033,7 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 					layout.Flexed(1, func(gtx C) D {
 						col := p.SignalAmber
-						if busy {
+						if busyForTab {
 							col = p.DiagTeal
 						}
 						return DrawLabel(gtx, th, statusMsg, unit.Sp(10.5), col, false)
@@ -738,7 +1049,7 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 					if len(flatRows) == 0 {
 						return layout.Inset{Top: unit.Dp(12), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 							msg := "탐지된 MITRE ATT&CK 의심 행위가 없습니다. PE 파일에서 [PE 정적 분석 실행]을 클릭하세요."
-							if busy {
+							if busyForTab {
 								msg = "[분석 중...] Import Table·문자열·ATT&CK 규칙 평가 중..."
 							} else if rep != nil {
 								msg = "의심 API/문자열 규칙에 매칭된 항목이 없습니다 (정적 분석 기준)."
@@ -746,21 +1057,25 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 							return DrawLabel(gtx, th, msg, unit.Sp(11), p.TextSilver, false)
 						})
 					}
-					count := len(flatRows)
-					if count > maxPEFindingRow {
-						count = maxPEFindingRow
-					}
-					return st.peFindingsList.Layout(gtx, count, func(gtx C, i int) D {
+					st.peRowClicks.BeginFrame()
+					return st.peFindingsList.Layout(gtx, len(flatRows), func(gtx C, i int) D {
 						row := flatRows[i]
-						if st.peRowClicks[i].Clicked(gtx) && hc != nil && hc.Buf != nil && row.offset >= 0 && row.length > 0 {
-							hc.SetHighlight(int(row.offset), row.length, peSeverityColor(row.severity), 18)
+						clk := st.peRowClicks.Get(i)
+						if clk.Clicked(gtx) && hc != nil && hc.Buf != nil && row.offset >= 0 {
+							jumpLen := row.length
+							if jumpLen <= 0 {
+								jumpLen = 1
+							}
+							hc.SetHighlight(int(row.offset), jumpLen, peSeverityColor(row.severity), hc.VisRows())
 						}
-						return st.peRowClicks[i].Layout(gtx, func(gtx C) D {
+						return clk.Layout(gtx, func(gtx C) D {
 							pointer.CursorPointer.Add(gtx.Ops)
 							rowH := gtx.Dp(unit.Dp(22))
 							w := gtx.Constraints.Max.X
 							bg := p.BilletPanel
-							if row.isHeader {
+							if clk.Hovered() {
+								bg = ARGB(0xFF252D3A)
+							} else if row.isHeader {
 								bg = ARGB(0xFF1E242E)
 							} else if i%2 == 1 {
 								bg = ARGB(0xFF171A1F)
@@ -772,15 +1087,21 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 								layout.Inset{Top: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 										layout.Rigid(func(gtx C) D {
-											gtx.Constraints.Min.X = gtx.Dp(unit.Dp(66))
+											cw := gtx.Dp(unit.Dp(68))
+											gtx.Constraints.Min.X = cw
+											gtx.Constraints.Max.X = cw
 											return DrawMonoLabel(gtx, th, "["+row.severity+"]", unit.Sp(10), sevCol, true)
 										}),
 										layout.Rigid(func(gtx C) D {
-											gtx.Constraints.Min.X = gtx.Dp(unit.Dp(130))
+											cw := gtx.Dp(unit.Dp(132))
+											gtx.Constraints.Min.X = cw
+											gtx.Constraints.Max.X = cw
 											return DrawMonoLabel(gtx, th, row.attackID, unit.Sp(10), p.SignalAmber, true)
 										}),
 										layout.Rigid(func(gtx C) D {
-											gtx.Constraints.Min.X = gtx.Dp(unit.Dp(96))
+											cw := gtx.Dp(unit.Dp(96))
+											gtx.Constraints.Min.X = cw
+											gtx.Constraints.Max.X = cw
 											return DrawLabel(gtx, th, row.category, unit.Sp(10), p.TextAlabaster, true)
 										}),
 										layout.Flexed(1, func(gtx C) D {
@@ -792,11 +1113,15 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 								layout.Inset{Top: unit.Dp(3), Left: unit.Dp(24), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 										layout.Rigid(func(gtx C) D {
-											gtx.Constraints.Min.X = gtx.Dp(unit.Dp(64))
+											cw := gtx.Dp(unit.Dp(66))
+											gtx.Constraints.Min.X = cw
+											gtx.Constraints.Max.X = cw
 											return DrawMonoLabel(gtx, th, "└ "+row.evKind, unit.Sp(10), p.DiagTeal, false)
 										}),
 										layout.Rigid(func(gtx C) D {
-											gtx.Constraints.Min.X = gtx.Dp(unit.Dp(86))
+											cw := gtx.Dp(unit.Dp(88))
+											gtx.Constraints.Min.X = cw
+											gtx.Constraints.Max.X = cw
 											return DrawMonoLabel(gtx, th, fmt.Sprintf("0x%08X", row.offset), unit.Sp(10), p.LogicBlue, false)
 										}),
 										layout.Flexed(1, func(gtx C) D {
@@ -821,7 +1146,7 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 							}
 							rh := rep.RichHeader
 							if st.peRichClick.Clicked(gtx) && hc != nil && hc.Buf != nil && rh.RichOffset > rh.DanSOffset {
-								hc.SetHighlight(int(rh.DanSOffset), int(rh.RichOffset-rh.DanSOffset+8), 0xFF56B6C2, 18)
+								hc.SetHighlight(int(rh.DanSOffset), int(rh.RichOffset-rh.DanSOffset+8), 0xFF56B6C2, hc.VisRows())
 							}
 							return st.peRichClick.Layout(gtx, func(gtx C) D {
 								pointer.CursorPointer.Add(gtx.Ops)
@@ -848,21 +1173,21 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 									return DrawLabel(gtx, th, msg, unit.Sp(10), p.TextMuted, false)
 								})
 							}
-							nH := len(rep.Heuristics)
-							if nH > maxPEHeurRow {
-								nH = maxPEHeurRow
-							}
-							return st.peHeurList.Layout(gtx, nH, func(gtx C, i int) D {
+							st.peHeurClicks.BeginFrame()
+							return st.peHeurList.Layout(gtx, len(rep.Heuristics), func(gtx C, i int) D {
 								h := rep.Heuristics[i]
-								if st.peHeurClicks[i].Clicked(gtx) && hc != nil && hc.Buf != nil && h.Offset >= 0 && h.Length > 0 {
-									hc.SetHighlight(int(h.Offset), h.Length, peSeverityColor(h.Severity), 18)
+								clk := st.peHeurClicks.Get(i)
+								if clk.Clicked(gtx) && hc != nil && hc.Buf != nil && h.Offset >= 0 && h.Length > 0 {
+									hc.SetHighlight(int(h.Offset), h.Length, peSeverityColor(h.Severity), hc.VisRows())
 								}
-								return st.peHeurClicks[i].Layout(gtx, func(gtx C) D {
+								return clk.Layout(gtx, func(gtx C) D {
 									pointer.CursorPointer.Add(gtx.Ops)
 									rowH := gtx.Dp(unit.Dp(22))
 									w := gtx.Constraints.Max.X
 									bg := p.BilletPanel
-									if i%2 == 1 {
+									if clk.Hovered() {
+										bg = ARGB(0xFF222832)
+									} else if i%2 == 1 {
 										bg = ARGB(0xFF171A1F)
 									}
 									FillRect(gtx, image.Pt(w, rowH), bg)
@@ -870,11 +1195,15 @@ func (ps *PanelsState) layoutPEAnalysisTab(gtx C, th *WorkstationTheme, hc *HexC
 									layout.Inset{Top: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
 										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 											layout.Rigid(func(gtx C) D {
-												gtx.Constraints.Min.X = gtx.Dp(unit.Dp(60))
+												cw := gtx.Dp(unit.Dp(62))
+												gtx.Constraints.Min.X = cw
+												gtx.Constraints.Max.X = cw
 												return DrawMonoLabel(gtx, th, "["+h.Severity+"]", unit.Sp(9.5), sevCol, true)
 											}),
 											layout.Rigid(func(gtx C) D {
-												gtx.Constraints.Min.X = gtx.Dp(unit.Dp(78))
+												cw := gtx.Dp(unit.Dp(82))
+												gtx.Constraints.Min.X = cw
+												gtx.Constraints.Max.X = cw
 												return DrawMonoLabel(gtx, th, fmt.Sprintf("0x%08X", h.Offset), unit.Sp(9.5), p.LogicBlue, false)
 											}),
 											layout.Flexed(1, func(gtx C) D {

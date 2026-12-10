@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"hex_editor_agy/internal/templates"
 )
 
 // StringKind classifies a YARA string pattern.
@@ -24,13 +26,15 @@ const (
 	KindRegex
 )
 
-// HexToken represents a single element in a YARA hex pattern ({ 4D 5A ?? [2-4] 50 45 }).
+// HexToken represents a single element in a YARA hex pattern ({ 4D 5A ?? [2-4] (90|CC) 50 45 }).
 type HexToken struct {
-	IsJump   bool
-	JumpMin  int
-	JumpMax  int
-	Value    byte
-	Mask     byte // 0xFF = exact, 0x00 = ??, 0xF0 = X?, 0x0F = ?X
+	IsJump  bool
+	JumpMin int
+	JumpMax int
+	Value   byte
+	Mask    byte // 0xFF = exact, 0x00 = ??, 0xF0 = X?, 0x0F = ?X
+	IsAlt   bool
+	Alts    [][]HexToken
 }
 
 // StringDef defines a single $identifier pattern inside a YARA rule.
@@ -46,6 +50,8 @@ type StringDef struct {
 	ASCII    bool
 	FullWord bool
 	XOR      bool
+	XORMin   byte
+	XORMax   byte
 }
 
 // Rule represents a parsed YARA rule.
@@ -127,6 +133,19 @@ func ParseRules(src string) ([]Rule, error) {
 		pos = skipWS(cleaned, pos)
 		if pos >= n {
 			break
+		}
+		// Allow top-level YARA module imports such as: import "pe"
+		if strings.HasPrefix(cleaned[pos:], "import") && (pos+6 < n && isIdentBreak(cleaned[pos+6])) {
+			pos = skipWS(cleaned, pos+6)
+			if pos >= n || cleaned[pos] != '"' {
+				return nil, fmt.Errorf("YARA import 문법 오류: 모듈 문자열이 필요합니다 (위치 %d)", pos)
+			}
+			endQ := findClosingQuote(cleaned, pos)
+			if endQ < 0 {
+				return nil, fmt.Errorf("YARA import 문자열 따옴표가 닫히지 않았습니다 (위치 %d)", pos)
+			}
+			pos = endQ + 1
+			continue
 		}
 		if !strings.HasPrefix(cleaned[pos:], "rule") || (pos+4 < n && !isIdentBreak(cleaned[pos+4])) {
 			return nil, fmt.Errorf("YARA 문법 오류: 'rule' 키워드가 필요합니다 (위치 %d)", pos)
@@ -293,6 +312,10 @@ func parseRuleBody(name string, tags []string, body string) (Rule, error) {
 	if r.Condition == "" {
 		return r, fmt.Errorf("룰 '%s': condition 식이 비어 있습니다", name)
 	}
+	// Pre-validate condition syntax during ParseRules so typos fail loudly instead of silently returning 0 matches.
+	if _, err := evalConditionReader(r.Condition, r.Strings, nil, nil, 0); err != nil {
+		return r, fmt.Errorf("룰 '%s' condition 문법 오류: %w", name, err)
+	}
 	return r, nil
 }
 
@@ -315,32 +338,45 @@ func parseMetaSection(sec string, meta map[string]string) {
 
 func parseStringsSection(sec string) ([]StringDef, error) {
 	var defs []StringDef
-	for _, rawLine := range strings.Split(sec, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
+	pos := 0
+	n := len(sec)
+
+	for pos < n {
+		pos = skipWS(sec, pos)
+		if pos >= n {
+			break
 		}
-		if !strings.HasPrefix(line, "$") {
-			continue
+		if sec[pos] != '$' {
+			return nil, fmt.Errorf("문자열 식별자 '$'가 필요합니다 (위치 %d)", pos)
 		}
-		eq := strings.IndexByte(line, '=')
-		if eq <= 1 {
-			return nil, fmt.Errorf("잘못된 문자열 정의: %q", line)
+		idStart := pos
+		pos++
+		for pos < n && isIdentChar(sec[pos]) {
+			pos++
 		}
-		id := strings.TrimSpace(line[:eq])
-		rhs := strings.TrimSpace(line[eq+1:])
-		if rhs == "" {
+		id := sec[idStart:pos]
+		if len(id) < 2 {
+			return nil, fmt.Errorf("문자열 식별자가 비어 있습니다 (위치 %d)", idStart)
+		}
+
+		pos = skipWS(sec, pos)
+		if pos >= n || sec[pos] != '=' {
+			return nil, fmt.Errorf("문자열 '%s' 뒤에 '='가 필요합니다", id)
+		}
+		pos++
+		pos = skipWS(sec, pos)
+		if pos >= n {
 			return nil, fmt.Errorf("문자열 '%s' 값이 비어 있습니다", id)
 		}
 
 		def := StringDef{ID: id}
-		switch rhs[0] {
+		switch sec[pos] {
 		case '"':
-			endIdx := findClosingQuote(rhs, 0)
+			endIdx := findClosingQuote(sec, pos)
 			if endIdx < 0 {
 				return nil, fmt.Errorf("문자열 '%s' 따옴표가 닫히지 않았습니다", id)
 			}
-			literal := rhs[1:endIdx]
+			literal := sec[pos+1 : endIdx]
 			decoded, err := unescapeYARAString(literal)
 			if err != nil {
 				return nil, fmt.Errorf("문자열 '%s' 이스케이프 오류: %w", id, err)
@@ -348,10 +384,25 @@ func parseStringsSection(sec string) ([]StringDef, error) {
 			def.Kind = KindText
 			def.RawText = literal
 			def.Pattern = decoded
-			mods := strings.Fields(rhs[endIdx+1:])
+			pos = endIdx + 1
+
 			explicitASCII := false
-			for _, m := range mods {
-				switch strings.ToLower(m) {
+			for {
+				nextPos := skipWS(sec, pos)
+				if nextPos >= n || sec[nextPos] == '$' {
+					pos = nextPos
+					break
+				}
+				wStart := nextPos
+				wEnd := wStart
+				for wEnd < n && isIdentChar(sec[wEnd]) {
+					wEnd++
+				}
+				if wEnd == wStart {
+					return nil, fmt.Errorf("문자열 '%s' 뒤에 알 수 없는 토큰 %q", id, sec[wStart:wStart+1])
+				}
+				mod := strings.ToLower(sec[wStart:wEnd])
+				switch mod {
 				case "nocase":
 					def.NoCase = true
 				case "wide":
@@ -363,43 +414,148 @@ func parseStringsSection(sec string) ([]StringDef, error) {
 					def.FullWord = true
 				case "xor":
 					def.XOR = true
+					def.XORMin = 0x00
+					def.XORMax = 0xFF
+					pos = wEnd
+					// Optional custom XOR key or range: xor(0x5A) or xor(0x01-0xFF)
+					if pOpen := skipWS(sec, pos); pOpen < n && sec[pOpen] == '(' {
+						pClose := strings.IndexByte(sec[pOpen:], ')')
+						if pClose < 0 {
+							return nil, fmt.Errorf("문자열 '%s' xor(...) 닫는 괄호 ')'가 누락되었습니다", id)
+						}
+						lo, hi, xerr := parseXORRange(sec[pOpen+1 : pOpen+pClose])
+						if xerr != nil {
+							return nil, fmt.Errorf("문자열 '%s' xor 범위 오류: %w", id, xerr)
+						}
+						def.XORMin = lo
+						def.XORMax = hi
+						pos = pOpen + pClose + 1
+					}
+					continue
+				case "private":
+					// recognized modifier (no-op for matching)
+				default:
+					return nil, fmt.Errorf("문자열 '%s'에 지원하지 않는 수식어: %q", id, sec[wStart:wEnd])
 				}
+				pos = wEnd
 			}
 			if !def.Wide && !explicitASCII && !def.XOR {
 				def.ASCII = true
 			}
+
 		case '{':
-			endIdx := strings.IndexByte(rhs, '}')
-			if endIdx < 0 {
+			endRel := strings.IndexByte(sec[pos:], '}')
+			if endRel < 0 {
 				return nil, fmt.Errorf("Hex 패턴 '%s' '}'가 닫히지 않았습니다", id)
 			}
-			tokens, err := parseHexPattern(rhs[1:endIdx])
+			endIdx := pos + endRel
+			tokens, err := parseHexPattern(sec[pos+1 : endIdx])
 			if err != nil {
 				return nil, fmt.Errorf("Hex 패턴 '%s' 오류: %w", id, err)
 			}
 			def.Kind = KindHex
-			def.RawText = rhs[:endIdx+1]
+			def.RawText = sec[pos : endIdx+1]
 			def.HexSeq = tokens
+			pos = endIdx + 1
+
+			// Allow optional trailing modifier like "private"
+			for {
+				nextPos := skipWS(sec, pos)
+				if nextPos >= n || sec[nextPos] == '$' {
+					pos = nextPos
+					break
+				}
+				wStart := nextPos
+				wEnd := wStart
+				for wEnd < n && isIdentChar(sec[wEnd]) {
+					wEnd++
+				}
+				if wEnd == wStart {
+					return nil, fmt.Errorf("Hex 패턴 '%s' 뒤에 알 수 없는 토큰 %q", id, sec[wStart:wStart+1])
+				}
+				if strings.ToLower(sec[wStart:wEnd]) != "private" {
+					return nil, fmt.Errorf("Hex 패턴 '%s'에 지원하지 않는 수식어: %q", id, sec[wStart:wEnd])
+				}
+				pos = wEnd
+			}
+
 		case '/':
-			endIdx := findClosingRegex(rhs, 0)
+			endIdx := findClosingRegex(sec, pos)
 			if endIdx < 0 {
 				return nil, fmt.Errorf("정규식 '%s' '/'가 닫히지 않았습니다", id)
 			}
-			expr := rhs[1:endIdx]
-			rest := strings.TrimSpace(rhs[endIdx+1:])
+			expr := sec[pos+1 : endIdx]
+			def.RawText = sec[pos : endIdx+1]
+			pos = endIdx + 1
+
+			dotAll := false
+			// Parse inline regex flags directly attached to closing '/' (e.g., /expr/is)
+			for pos < n && isIdentChar(sec[pos]) {
+				switch sec[pos] {
+				case 'i':
+					def.NoCase = true
+				case 's':
+					dotAll = true
+				default:
+					return nil, fmt.Errorf("정규식 '%s'에 지원하지 않는 플래그: %q", id, string(sec[pos]))
+				}
+				pos++
+			}
+
+			explicitASCII := false
+			for {
+				nextPos := skipWS(sec, pos)
+				if nextPos >= n || sec[nextPos] == '$' {
+					pos = nextPos
+					break
+				}
+				wStart := nextPos
+				wEnd := wStart
+				for wEnd < n && isIdentChar(sec[wEnd]) {
+					wEnd++
+				}
+				if wEnd == wStart {
+					return nil, fmt.Errorf("정규식 '%s' 뒤에 알 수 없는 토큰 %q", id, sec[wStart:wStart+1])
+				}
+				mod := strings.ToLower(sec[wStart:wEnd])
+				switch mod {
+				case "nocase":
+					def.NoCase = true
+				case "wide":
+					def.Wide = true
+				case "ascii":
+					def.ASCII = true
+					explicitASCII = true
+				case "fullword":
+					def.FullWord = true
+				case "private":
+					// recognized modifier
+				default:
+					return nil, fmt.Errorf("정규식 '%s'에 지원하지 않는 수식어: %q", id, sec[wStart:wEnd])
+				}
+				pos = wEnd
+			}
+			if !def.Wide && !explicitASCII {
+				def.ASCII = true
+			}
+
 			flags := ""
-			if strings.HasPrefix(rest, "i") || strings.Contains(rest, "nocase") {
+			if def.NoCase && dotAll {
+				flags = "(?is)"
+			} else if def.NoCase {
 				flags = "(?i)"
+			} else if dotAll {
+				flags = "(?s)"
 			}
 			re, err := regexp.Compile(flags + expr)
 			if err != nil {
 				return nil, fmt.Errorf("정규식 '%s' 컴파일 실패: %w", id, err)
 			}
 			def.Kind = KindRegex
-			def.RawText = rhs[:endIdx+1]
 			def.Regex = re
+
 		default:
-			return nil, fmt.Errorf("지원하지 않는 문자열 형식: %q", line)
+			return nil, fmt.Errorf("지원하지 않는 문자열 형식: %q", sec[pos:min(pos+24, n)])
 		}
 
 		defs = append(defs, def)
@@ -407,13 +563,124 @@ func parseStringsSection(sec string) ([]StringDef, error) {
 	return defs, nil
 }
 
+func parseXORRange(inner string) (byte, byte, error) {
+	inner = strings.TrimSpace(inner)
+	if inner == "" {
+		return 0, 0, errors.New("빈 xor 범위")
+	}
+	if dash := strings.IndexByte(inner, '-'); dash >= 0 {
+		lo, err1 := strconv.ParseInt(strings.TrimSpace(inner[:dash]), 0, 64)
+		hi, err2 := strconv.ParseInt(strings.TrimSpace(inner[dash+1:]), 0, 64)
+		if err1 != nil || err2 != nil || lo < 0 || hi > 255 || lo > hi {
+			return 0, 0, fmt.Errorf("유효하지 않은 xor 범위 %q (0x00-0xFF)", inner)
+		}
+		return byte(lo), byte(hi), nil
+	}
+	v, err := strconv.ParseInt(inner, 0, 64)
+	if err != nil || v < 0 || v > 255 {
+		return 0, 0, fmt.Errorf("유효하지 않은 xor 키 %q (0x00..0xFF)", inner)
+	}
+	return byte(v), byte(v), nil
+}
+
+func tokenizeHexPattern(inner string) ([]string, error) {
+	var toks []string
+	i := 0
+	n := len(inner)
+	for i < n {
+		if unicode.IsSpace(rune(inner[i])) {
+			i++
+			continue
+		}
+		switch inner[i] {
+		case '(', ')', '|':
+			toks = append(toks, string(inner[i]))
+			i++
+		case '[':
+			end := strings.IndexByte(inner[i:], ']')
+			if end < 0 {
+				return nil, errors.New("Hex 점프 ']'가 닫히지 않았습니다")
+			}
+			toks = append(toks, inner[i:i+end+1])
+			i += end + 1
+		default:
+			start := i
+			for i < n && !unicode.IsSpace(rune(inner[i])) && inner[i] != '(' && inner[i] != ')' && inner[i] != '|' && inner[i] != '[' {
+				i++
+			}
+			toks = append(toks, inner[start:i])
+		}
+	}
+	return toks, nil
+}
+
 func parseHexPattern(inner string) ([]HexToken, error) {
-	fields := strings.Fields(inner)
-	if len(fields) == 0 {
+	rawToks, err := tokenizeHexPattern(inner)
+	if err != nil {
+		return nil, err
+	}
+	if len(rawToks) == 0 {
 		return nil, errors.New("빈 Hex 패턴")
 	}
-	tokens := make([]HexToken, 0, len(fields))
-	for _, f := range fields {
+	pos := 0
+	seq, err := parseHexSeq(rawToks, &pos, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	if pos < len(rawToks) {
+		return nil, fmt.Errorf("예기치 않은 Hex 토큰: %q", rawToks[pos])
+	}
+	if len(seq) == 0 {
+		return nil, errors.New("빈 Hex 패턴")
+	}
+	return seq, nil
+}
+
+func parseHexSeq(rawToks []string, pos *int, depth int, inGroup bool) ([]HexToken, error) {
+	if depth > 8 {
+		return nil, errors.New("Hex 선택지 중첩 한도(8단계)를 초과했습니다")
+	}
+	var tokens []HexToken
+	for *pos < len(rawToks) {
+		f := rawToks[*pos]
+		if inGroup && (f == ")" || f == "|") {
+			break
+		}
+		if f == ")" || f == "|" {
+			return nil, fmt.Errorf("괄호 외부의 잘못된 Hex 토큰: %q", f)
+		}
+		if f == "(" {
+			*pos++
+			var alts [][]HexToken
+			for {
+				branch, err := parseHexSeq(rawToks, pos, depth+1, true)
+				if err != nil {
+					return nil, err
+				}
+				if len(branch) == 0 {
+					return nil, errors.New("Hex 선택지 '(...)' 내부에 빈 분기가 있습니다")
+				}
+				alts = append(alts, branch)
+				if *pos >= len(rawToks) {
+					return nil, errors.New("Hex 선택지 닫는 괄호 ')'가 누락되었습니다")
+				}
+				if rawToks[*pos] == "|" {
+					*pos++
+					continue
+				}
+				if rawToks[*pos] == ")" {
+					*pos++
+					break
+				}
+			}
+			if len(alts) == 1 {
+				tokens = append(tokens, alts[0]...)
+			} else {
+				tokens = append(tokens, HexToken{IsAlt: true, Alts: alts})
+			}
+			continue
+		}
+		*pos++
 		if strings.HasPrefix(f, "[") && strings.HasSuffix(f, "]") {
 			rng := f[1 : len(f)-1]
 			if dash := strings.IndexByte(rng, '-'); dash >= 0 {
@@ -457,13 +724,62 @@ func parseHexPattern(inner string) ([]HexToken, error) {
 	return tokens, nil
 }
 
+func hexSeqMaxLen(seq []HexToken) int {
+	total := 0
+	for _, t := range seq {
+		if t.IsJump {
+			total += t.JumpMax
+		} else if t.IsAlt {
+			best := 0
+			for _, alt := range t.Alts {
+				if l := hexSeqMaxLen(alt); l > best {
+					best = l
+				}
+			}
+			total += best
+		} else {
+			total++
+		}
+	}
+	return total
+}
+
 // Scan evaluates all parsed YARA rules against data and returns matching rules with hit offsets.
 func Scan(rules []Rule, data []byte, maxHitsPerString int) []RuleMatch {
 	return ScanReader(rules, bytes.NewReader(data), int64(len(data)), maxHitsPerString)
 }
 
+func calcRequiredOverlap(rules []Rule) int {
+	const (
+		minOverlap = 8192
+		maxOverlap = 256 * 1024
+	)
+	overlap := minOverlap
+	for _, rule := range rules {
+		for _, sd := range rule.Strings {
+			need := 0
+			switch sd.Kind {
+			case KindText:
+				need = len(sd.Pattern)
+				if sd.Wide {
+					need *= 2
+				}
+			case KindHex:
+				need = hexSeqMaxLen(sd.HexSeq)
+			}
+			if need > overlap {
+				overlap = need
+			}
+		}
+	}
+	if overlap > maxOverlap {
+		overlap = maxOverlap
+	}
+	return overlap
+}
+
 // ScanReader evaluates all parsed YARA rules over r (of total length size) in 1 MiB sliding windows
-// with 8 KiB overlap so multi-megabyte mmap/PieceTable files are scanned without full-file allocation.
+// with dynamic overlap so multi-megabyte mmap/PieceTable files are scanned without full-file allocation.
 func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) []RuleMatch {
 	if len(rules) == 0 || r == nil || size < 0 {
 		return nil
@@ -473,9 +789,9 @@ func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) [
 	}
 	const (
 		chunkSize    = 1024 * 1024
-		overlap      = 8192
 		maxScanLimit = 256 * 1024 * 1024
 	)
+	overlap := calcRequiredOverlap(rules)
 	scanSize := size
 	if scanSize > maxScanLimit {
 		scanSize = maxScanLimit
@@ -483,10 +799,12 @@ func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) [
 
 	hitsPerRule := make([]map[string][]StringHit, len(rules))
 	seenPerRule := make([]map[string]map[int]bool, len(rules))
+	regexCoveredEnd := make([]map[string]int64, len(rules))
 	hasStrings := false
 	for ri, rule := range rules {
 		hitsPerRule[ri] = make(map[string][]StringHit, len(rule.Strings))
 		seenPerRule[ri] = make(map[string]map[int]bool, len(rule.Strings))
+		regexCoveredEnd[ri] = make(map[string]int64, len(rule.Strings))
 		for _, sd := range rule.Strings {
 			seenPerRule[ri][sd.ID] = make(map[int]bool)
 			hasStrings = true
@@ -521,14 +839,24 @@ func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) [
 				}
 			}
 			window := buf[:n]
+			isLastChunk := base+int64(n) >= scanSize
 			for ri, rule := range rules {
 				for _, sd := range rule.Strings {
 					remQuota := maxHitsPerString - len(hitsPerRule[ri][sd.ID])
 					if remQuota <= 0 {
 						continue
 					}
-					subHits := matchStringDefWindow(sd, window, tail, remQuota)
-					isLastChunk := base+int64(n) >= scanSize
+					minStart := 0
+					if sd.Kind == KindRegex {
+						if cov := regexCoveredEnd[ri][sd.ID]; cov > base {
+							delta := cov - base
+							if delta >= int64(n) {
+								continue
+							}
+							minStart = int(delta)
+						}
+					}
+					subHits := matchStringDefWindow(sd, window, tail, base, minStart, isLastChunk, remQuota)
 					for _, h := range subHits {
 						if !isLastChunk && h.Offset >= chunkSize {
 							continue
@@ -540,6 +868,11 @@ func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) [
 						seenPerRule[ri][sd.ID][gOff] = true
 						h.Offset = gOff
 						hitsPerRule[ri][sd.ID] = append(hitsPerRule[ri][sd.ID], h)
+						if sd.Kind == KindRegex {
+							if gEnd := int64(gOff) + int64(h.Length); gEnd > regexCoveredEnd[ri][sd.ID] {
+								regexCoveredEnd[ri][sd.ID] = gEnd
+							}
+						}
 						if len(hitsPerRule[ri][sd.ID]) >= maxHitsPerString {
 							break
 						}
@@ -549,17 +882,27 @@ func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) [
 		}
 	}
 
+	peCache := &peModuleCache{reader: r, size: size}
 	var results []RuleMatch
 	for ri, rule := range rules {
 		hitsByID := hitsPerRule[ri]
 		var allHits []StringHit
 		for _, sd := range rule.Strings {
-			allHits = append(allHits, hitsByID[sd.ID]...)
+			// Ensure per-string hits are strictly sorted by offset so @id[1], @id[2], ... are exact
+			// even when multiple modifiers (e.g., ascii + wide) produced hits in separate passes.
+			sh := hitsByID[sd.ID]
+			if len(sh) > 1 {
+				sort.Slice(sh, func(a, b int) bool {
+					return sh[a].Offset < sh[b].Offset
+				})
+				hitsByID[sd.ID] = sh
+			}
+			allHits = append(allHits, sh...)
 		}
 		sort.Slice(allHits, func(a, b int) bool {
 			return allHits[a].Offset < allHits[b].Offset
 		})
-		matched, err := evalConditionReader(rule.Condition, rule.Strings, hitsByID, r, size)
+		matched, err := evalConditionReaderWithPE(rule.Condition, rule.Strings, hitsByID, r, size, peCache)
 		if err == nil && matched {
 			results = append(results, RuleMatch{
 				RuleName:    rule.Name,
@@ -572,47 +915,285 @@ func ScanReader(rules []Rule, r io.ReaderAt, size int64, maxHitsPerString int) [
 	return results
 }
 
-func matchStringDefWindow(s StringDef, data []byte, prevTail []byte, maxHits int) []StringHit {
+func matchStringDefWindow(s StringDef, data []byte, prevTail []byte, base int64, regexMinStart int, isLastChunk bool, maxHits int) []StringHit {
 	var hits []StringHit
 	switch s.Kind {
 	case KindText:
-		if s.ASCII {
-			hits = append(hits, findTextBytesEx(s.ID, data, prevTail, s.Pattern, s.NoCase, s.FullWord, false, maxHits)...)
-		}
-		if s.Wide && len(hits) < maxHits {
-			widePat := toUTF16LE(s.Pattern)
-			hits = append(hits, findTextBytesEx(s.ID, data, prevTail, widePat, s.NoCase, s.FullWord, true, maxHits-len(hits))...)
-		}
-		if s.XOR && len(hits) < maxHits {
+		if s.XOR {
+			xMin, xMax := s.XORMin, s.XORMax
+			if xMin == 0 && xMax == 0 && !s.NoCase {
+				// Preserve backward compatibility for manually constructed StringDef{XOR: true}
+				xMax = 0xFF
+			}
 			if s.ASCII || !s.Wide {
-				hits = append(hits, findXORBytes(s.ID, data, s.Pattern, maxHits-len(hits))...)
+				hits = append(hits, findXORBytesEx(s.ID, data, prevTail, s.Pattern, s.FullWord, false, xMin, xMax, maxHits)...)
 			}
-			if s.Wide && len(hits) < maxHits {
+			if s.Wide {
 				widePat := toUTF16LE(s.Pattern)
-				hits = append(hits, findXORBytes(s.ID, data, widePat, maxHits-len(hits))...)
+				hits = append(hits, findXORBytesEx(s.ID, data, prevTail, widePat, s.FullWord, true, xMin, xMax, maxHits)...)
 			}
+			if s.NoCase {
+				if s.ASCII || !s.Wide {
+					hits = append(hits, findTextBytesEx(s.ID, data, prevTail, s.Pattern, true, s.FullWord, false, maxHits)...)
+				}
+				if s.Wide {
+					widePat := toUTF16LE(s.Pattern)
+					hits = append(hits, findTextBytesEx(s.ID, data, prevTail, widePat, true, s.FullWord, true, maxHits)...)
+				}
+			}
+		} else {
+			if s.ASCII {
+				hits = append(hits, findTextBytesEx(s.ID, data, prevTail, s.Pattern, s.NoCase, s.FullWord, false, maxHits)...)
+			}
+			if s.Wide {
+				widePat := toUTF16LE(s.Pattern)
+				hits = append(hits, findTextBytesEx(s.ID, data, prevTail, widePat, s.NoCase, s.FullWord, true, maxHits)...)
+			}
+		}
+		if len(hits) > 1 {
+			sort.Slice(hits, func(a, b int) bool {
+				return hits[a].Offset < hits[b].Offset
+			})
+			dedup := hits[:0]
+			for _, h := range hits {
+				if len(dedup) > 0 && dedup[len(dedup)-1].Offset == h.Offset {
+					continue
+				}
+				dedup = append(dedup, h)
+				if len(dedup) >= maxHits {
+					break
+				}
+			}
+			hits = dedup
 		}
 	case KindHex:
 		hits = findHexSequence(s.ID, data, s.HexSeq, maxHits)
 	case KindRegex:
 		if s.Regex != nil {
-			locs := s.Regex.FindAllIndex(data, maxHits)
-			for _, loc := range locs {
-				hits = append(hits, StringHit{
-					StringID: s.ID,
-					Offset:   loc[0],
-					Length:   loc[1] - loc[0],
-					Preview:  formatPreview(data[loc[0]:loc[1]]),
+			if s.ASCII || !s.Wide {
+				hits = append(hits, findRegexASCII(s, data, prevTail, base, regexMinStart, isLastChunk, maxHits)...)
+			}
+			if s.Wide {
+				hits = append(hits, findRegexWide(s, data, prevTail, base, regexMinStart, isLastChunk, maxHits)...)
+			}
+			if len(hits) > 1 {
+				sort.Slice(hits, func(a, b int) bool {
+					return hits[a].Offset < hits[b].Offset
 				})
+				dedup := hits[:0]
+				for _, h := range hits {
+					if len(dedup) > 0 && dedup[len(dedup)-1].Offset == h.Offset {
+						continue
+					}
+					dedup = append(dedup, h)
+					if len(dedup) >= maxHits {
+						break
+					}
+				}
+				hits = dedup
 			}
 		}
 	}
 	return hits
 }
 
-func findXORBytes(id string, data, pat []byte, maxHits int) []StringHit {
-	if len(pat) < 2 || len(data) < len(pat) || maxHits <= 0 {
+func regexHasEndAnchor(raw string) bool {
+	// raw is "/expr/"
+	expr := raw
+	if len(expr) >= 2 && expr[0] == '/' && expr[len(expr)-1] == '/' {
+		expr = expr[1 : len(expr)-1]
+	}
+	for i := 0; i < len(expr); i++ {
+		if expr[i] == '\\' && i+1 < len(expr) {
+			if expr[i+1] == 'z' || expr[i+1] == 'Z' {
+				return true
+			}
+			i++
+			continue
+		}
+		if expr[i] == '$' {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyRegexStartAnchor(re *regexp.Regexp, prevByte byte, matchBytes []byte) bool {
+	// Verify that a match at chunk boundary offset 0 is still valid when preceded by the real prevByte
+	// (eliminates false '^' / '\A' / '\b' matches at chunk starts while preserving '(?m)^' after '\n').
+	probe := make([]byte, 1+len(matchBytes))
+	probe[0] = prevByte
+	copy(probe[1:], matchBytes)
+	loc := re.FindIndex(probe)
+	if loc == nil {
+		return false
+	}
+	if loc[0] >= 1 {
+		return true
+	}
+	// loc[0] == 0 means the regex matched starting at prevByte; test with a 2-byte prefix so '^' cannot fire at index 1.
+	probe2 := make([]byte, 2+len(matchBytes))
+	probe2[0] = 0x01
+	if prevByte == 0x01 {
+		probe2[0] = 0x02
+	}
+	probe2[1] = prevByte
+	copy(probe2[2:], matchBytes)
+	loc2 := re.FindIndex(probe2)
+	return loc2 != nil && loc2[0] >= 1
+}
+
+func findRegexASCII(s StringDef, data, prevTail []byte, base int64, minStart int, isLastChunk bool, maxHits int) []StringHit {
+	if minStart < 0 {
+		minStart = 0
+	}
+	if minStart >= len(data) || maxHits <= 0 {
 		return nil
+	}
+	sub := data[minStart:]
+	hasEndAnchor := !isLastChunk && regexHasEndAnchor(s.RawText)
+	var hits []StringHit
+	pos := 0
+	for pos < len(sub) && len(hits) < maxHits {
+		loc := s.Regex.FindIndex(sub[pos:])
+		if loc == nil {
+			break
+		}
+		mStart := pos + loc[0]
+		mEnd := pos + loc[1]
+		absOff := minStart + mStart
+		mLen := mEnd - mStart
+
+		valid := true
+		// Reject false start-of-text / word-boundary anchors at non-zero global offset
+		if mStart == 0 && (base+int64(minStart)) > 0 {
+			var prevByte byte
+			if minStart > 0 {
+				prevByte = data[minStart-1]
+			} else if len(prevTail) > 0 {
+				prevByte = prevTail[len(prevTail)-1]
+			}
+			if !verifyRegexStartAnchor(s.Regex, prevByte, sub[mStart:mEnd]) {
+				valid = false
+			}
+		}
+		// Reject false end-of-text anchor matches at artificial non-last chunk boundary
+		if valid && hasEndAnchor && mEnd == len(sub) {
+			valid = false
+		}
+		if valid && s.FullWord && !isFullWordAtEx(data, prevTail, absOff, mLen) {
+			valid = false
+		}
+		if valid {
+			hits = append(hits, StringHit{
+				StringID: s.ID,
+				Offset:   absOff,
+				Length:   mLen,
+				Preview:  formatPreview(data[absOff : absOff+mLen]),
+			})
+		}
+		if mEnd > pos {
+			pos = mEnd
+		} else {
+			pos++
+		}
+	}
+	return hits
+}
+
+func findRegexWide(s StringDef, data, prevTail []byte, base int64, minStart int, isLastChunk bool, maxHits int) []StringHit {
+	if minStart < 0 {
+		minStart = 0
+	}
+	if len(data)-minStart < 2 || maxHits <= 0 {
+		return nil
+	}
+	hasEndAnchor := !isLastChunk && regexHasEndAnchor(s.RawText)
+	var hits []StringHit
+	var narrow []byte
+
+	// Scan both even and odd 2-byte UTF-16LE alignments for ASCII runs (c, 0x00).
+	for align := 0; align < 2 && len(hits) < maxHits; align++ {
+		i := minStart
+		if (i & 1) != align {
+			i++
+		}
+		for i+1 < len(data) && len(hits) < maxHits {
+			if data[i] == 0x00 || data[i+1] != 0x00 {
+				i += 2
+				continue
+			}
+			runStart := i
+			narrow = narrow[:0]
+			for i+1 < len(data) && data[i] != 0x00 && data[i+1] == 0x00 {
+				narrow = append(narrow, data[i])
+				i += 2
+			}
+			if len(narrow) == 0 {
+				continue
+			}
+			pos := 0
+			for pos < len(narrow) && len(hits) < maxHits {
+				loc := s.Regex.FindIndex(narrow[pos:])
+				if loc == nil {
+					break
+				}
+				mStart := pos + loc[0]
+				mEnd := pos + loc[1]
+				off := runStart + mStart*2
+				mLen := (mEnd - mStart) * 2
+
+				valid := true
+				if mStart == 0 && (base+int64(off)) > 0 {
+					var prevByte byte
+					if off >= 2 && data[off-1] == 0x00 {
+						prevByte = data[off-2]
+					} else if off == 1 && len(prevTail) >= 1 && data[0] == 0x00 {
+						prevByte = prevTail[len(prevTail)-1]
+					} else if off == 0 && len(prevTail) >= 2 && prevTail[len(prevTail)-1] == 0x00 {
+						prevByte = prevTail[len(prevTail)-2]
+					}
+					if !verifyRegexStartAnchor(s.Regex, prevByte, narrow[mStart:mEnd]) {
+						valid = false
+					}
+				}
+				if valid && hasEndAnchor && off+mLen == len(data) {
+					valid = false
+				}
+				if valid && s.FullWord && !isFullWordWideAt(data, prevTail, off, mLen) {
+					valid = false
+				}
+				if valid {
+					hits = append(hits, StringHit{
+						StringID: s.ID,
+						Offset:   off,
+						Length:   mLen,
+						Preview:  formatPreview(narrow[mStart:mEnd]),
+					})
+				}
+				if mEnd > pos {
+					pos = mEnd
+				} else {
+					pos++
+				}
+			}
+		}
+	}
+	return hits
+}
+
+func findXORBytesEx(id string, data, prevTail, pat []byte, fullWord, isWide bool, minKey, maxKey byte, maxHits int) []StringHit {
+	if len(pat) < 2 || len(data) < len(pat) || maxHits <= 0 || minKey > maxKey {
+		return nil
+	}
+	checkFW := func(off int) bool {
+		if !fullWord {
+			return true
+		}
+		if isWide {
+			return isFullWordWideAt(data, prevTail, off, len(pat))
+		}
+		return isFullWordAtEx(data, prevTail, off, len(pat))
 	}
 	var hits []StringHit
 	diff01 := pat[0] ^ pat[1]
@@ -622,7 +1203,7 @@ func findXORBytes(id string, data, pat []byte, maxHits int) []StringHit {
 			continue
 		}
 		key := data[i] ^ pat[0]
-		if key == 0 {
+		if key < minKey || key > maxKey {
 			continue
 		}
 		matched := true
@@ -632,12 +1213,16 @@ func findXORBytes(id string, data, pat []byte, maxHits int) []StringHit {
 				break
 			}
 		}
-		if matched {
+		if matched && checkFW(i) {
+			preview := formatPreview(data[i : i+len(pat)])
+			if key != 0 {
+				preview = fmt.Sprintf("[XOR 0x%02X] %s", key, formatPreview(pat))
+			}
 			hits = append(hits, StringHit{
 				StringID: id,
 				Offset:   i,
 				Length:   len(pat),
-				Preview:  fmt.Sprintf("[XOR 0x%02X] %s", key, formatPreview(pat)),
+				Preview:  preview,
 			})
 		}
 	}
@@ -761,20 +1346,103 @@ func isFullWordWideAt(data, prevTail []byte, off, length int) bool {
 }
 
 func isWordByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	// Per official YARA fullword specification, delimiters are non-alphanumeric bytes ('_' is a delimiter).
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+type hexMemo struct {
+	slotOfTok  []int
+	numSlots   int
+	failedBits []uint64
+	failedMap  map[uint64]struct{}
+	useBits    bool
+}
+
+func newHexMemo(dataLen int, seq []HexToken) *hexMemo {
+	slotOfTok := make([]int, len(seq)+1)
+	for i := range slotOfTok {
+		slotOfTok[i] = -1
+	}
+	numSlots := 0
+	for i, t := range seq {
+		if ((t.IsJump && t.JumpMin != t.JumpMax) || (t.IsAlt && len(t.Alts) > 1)) && i+1 < len(seq) {
+			slotOfTok[i+1] = numSlots
+			numSlots++
+		}
+	}
+	if numSlots == 0 {
+		return nil
+	}
+	m := &hexMemo{
+		slotOfTok: slotOfTok,
+		numSlots:  numSlots,
+	}
+	// Use a flat bitset when <= 512 KiB (4M bits); fall back to bounded map for pathological patterns.
+	if dataLen > 0 && numSlots <= (4*1024*1024)/dataLen {
+		totalBits := (dataLen + 1) * numSlots
+		m.failedBits = make([]uint64, (totalBits+63)/64)
+		m.useBits = true
+	} else {
+		m.failedMap = make(map[uint64]struct{}, 1024)
+	}
+	return m
+}
+
+func (m *hexMemo) isFailed(pos, tokIdx int) bool {
+	if m == nil || tokIdx < 0 || tokIdx >= len(m.slotOfTok) {
+		return false
+	}
+	slot := m.slotOfTok[tokIdx]
+	if slot < 0 {
+		return false
+	}
+	if m.useBits {
+		bit := pos*m.numSlots + slot
+		return (m.failedBits[bit>>6] & (uint64(1) << (bit & 63))) != 0
+	}
+	key := (uint64(pos) << 20) | uint64(slot)
+	_, ok := m.failedMap[key]
+	return ok
+}
+
+func (m *hexMemo) markFailed(pos, tokIdx int) {
+	if m == nil || tokIdx < 0 || tokIdx >= len(m.slotOfTok) {
+		return
+	}
+	slot := m.slotOfTok[tokIdx]
+	if slot < 0 {
+		return
+	}
+	if m.useBits {
+		bit := pos*m.numSlots + slot
+		m.failedBits[bit>>6] |= uint64(1) << (bit & 63)
+		return
+	}
+	if len(m.failedMap) < 131072 {
+		key := (uint64(pos) << 20) | uint64(slot)
+		m.failedMap[key] = struct{}{}
+	}
 }
 
 func findHexSequence(id string, data []byte, seq []HexToken, maxHits int) []StringHit {
-	if len(seq) == 0 || len(data) == 0 {
+	if len(seq) == 0 || len(data) == 0 || maxHits <= 0 {
 		return nil
 	}
+	memo := newHexMemo(len(data), seq)
+	windowBudget := len(data) * 8
+	if windowBudget < 262144 {
+		windowBudget = 262144
+	}
+	if windowBudget > 4*1024*1024 {
+		windowBudget = 4 * 1024 * 1024
+	}
+
 	var hits []StringHit
-	for i := 0; i < len(data) && len(hits) < maxHits; i++ {
-		if !seq[0].IsJump && (data[i]&seq[0].Mask) != (seq[0].Value&seq[0].Mask) {
+	for i := 0; i < len(data) && len(hits) < maxHits && windowBudget > 0; i++ {
+		if !seq[0].IsJump && !seq[0].IsAlt && (data[i]&seq[0].Mask) != (seq[0].Value&seq[0].Mask) {
 			continue
 		}
-		budget := 65536
-		if endPos, ok := matchHexAt(data, i, seq, 0, &budget); ok {
+		if endPos, ok := matchHexAt(data, i, seq, 0, memo, &windowBudget); ok {
 			hits = append(hits, StringHit{
 				StringID: id,
 				Offset:   i,
@@ -786,9 +1454,59 @@ func findHexSequence(id string, data []byte, seq []HexToken, maxHits int) []Stri
 	return hits
 }
 
-func matchHexAt(data []byte, pos int, seq []HexToken, tokIdx int, budget *int) (int, bool) {
+func matchHexBranchThen(data []byte, pos int, branch []HexToken, bIdx int, contSeq []HexToken, contIdx int, memo *hexMemo, budget *int) (int, bool) {
+	if bIdx == len(branch) {
+		return matchHexAt(data, pos, contSeq, contIdx, memo, budget)
+	}
+	if *budget <= 0 {
+		return 0, false
+	}
+	*budget--
+	t := branch[bIdx]
+	if t.IsJump {
+		for skip := t.JumpMin; skip <= t.JumpMax; skip++ {
+			if pos+skip > len(data) || *budget <= 0 {
+				break
+			}
+			if endPos, ok := matchHexBranchThen(data, pos+skip, branch, bIdx+1, contSeq, contIdx, memo, budget); ok {
+				return endPos, true
+			}
+		}
+		return 0, false
+	}
+	if t.IsAlt {
+		for _, sub := range t.Alts {
+			if *budget <= 0 {
+				break
+			}
+			// Match nested alternation branch, then remainder of branch, then contSeq
+			if bIdx+1 == len(branch) {
+				if endPos, ok := matchHexBranchThen(data, pos, sub, 0, contSeq, contIdx, memo, budget); ok {
+					return endPos, true
+				}
+			} else {
+				tail := make([]HexToken, 0, len(branch)-(bIdx+1)+len(contSeq)-contIdx)
+				tail = append(tail, branch[bIdx+1:]...)
+				tail = append(tail, contSeq[contIdx:]...)
+				if endPos, ok := matchHexBranchThen(data, pos, sub, 0, tail, 0, nil, budget); ok {
+					return endPos, true
+				}
+			}
+		}
+		return 0, false
+	}
+	if pos >= len(data) || (data[pos]&t.Mask) != (t.Value&t.Mask) {
+		return 0, false
+	}
+	return matchHexBranchThen(data, pos+1, branch, bIdx+1, contSeq, contIdx, memo, budget)
+}
+
+func matchHexAt(data []byte, pos int, seq []HexToken, tokIdx int, memo *hexMemo, budget *int) (int, bool) {
 	if tokIdx == len(seq) {
 		return pos, true
+	}
+	if memo.isFailed(pos, tokIdx) {
+		return 0, false
 	}
 	if *budget <= 0 {
 		return 0, false
@@ -800,26 +1518,71 @@ func matchHexAt(data []byte, pos int, seq []HexToken, tokIdx int, budget *int) (
 			if pos+skip > len(data) || *budget <= 0 {
 				break
 			}
-			if endPos, ok := matchHexAt(data, pos+skip, seq, tokIdx+1, budget); ok {
+			if endPos, ok := matchHexAt(data, pos+skip, seq, tokIdx+1, memo, budget); ok {
 				return endPos, true
 			}
+		}
+		if *budget > 0 {
+			memo.markFailed(pos, tokIdx)
+		}
+		return 0, false
+	}
+	if t.IsAlt {
+		for _, alt := range t.Alts {
+			if *budget <= 0 {
+				break
+			}
+			if endPos, ok := matchHexBranchThen(data, pos, alt, 0, seq, tokIdx+1, memo, budget); ok {
+				return endPos, true
+			}
+		}
+		if *budget > 0 {
+			memo.markFailed(pos, tokIdx)
 		}
 		return 0, false
 	}
 	if pos >= len(data) {
+		memo.markFailed(pos, tokIdx)
 		return 0, false
 	}
 	if (data[pos] & t.Mask) != (t.Value & t.Mask) {
+		memo.markFailed(pos, tokIdx)
 		return 0, false
 	}
-	return matchHexAt(data, pos+1, seq, tokIdx+1, budget)
+	endPos, ok := matchHexAt(data, pos+1, seq, tokIdx+1, memo, budget)
+	if !ok && *budget > 0 {
+		memo.markFailed(pos, tokIdx)
+	}
+	return endPos, ok
 }
 
 // --- Condition Evaluator ---
 
 type condVal struct {
-	val   int64
-	undef bool
+	val    int64
+	strVal string
+	isStr  bool
+	undef  bool
+}
+
+type peModuleCache struct {
+	reader io.ReaderAt
+	size   int64
+	loaded bool
+	table  *templates.PEImportTable
+}
+
+func (c *peModuleCache) get() *templates.PEImportTable {
+	if c == nil || c.reader == nil || c.size < 64 {
+		return nil
+	}
+	if !c.loaded {
+		c.loaded = true
+		if tbl, err := templates.ParsePEImports(c.reader, c.size); err == nil {
+			c.table = tbl
+		}
+	}
+	return c.table
 }
 
 type condEval struct {
@@ -830,10 +1593,18 @@ type condEval struct {
 	hitsByID map[string][]StringHit
 	reader   io.ReaderAt
 	fileSize int64
+	peCache  *peModuleCache
 }
 
 func evalConditionReader(expr string, defs []StringDef, hitsByID map[string][]StringHit, r io.ReaderAt, fileSize int64) (bool, error) {
-	toks := tokenizeCondition(expr)
+	return evalConditionReaderWithPE(expr, defs, hitsByID, r, fileSize, &peModuleCache{reader: r, size: fileSize})
+}
+
+func evalConditionReaderWithPE(expr string, defs []StringDef, hitsByID map[string][]StringHit, r io.ReaderAt, fileSize int64, peCache *peModuleCache) (bool, error) {
+	toks, err := tokenizeCondition(expr)
+	if err != nil {
+		return false, err
+	}
 	if len(toks) == 0 {
 		return false, errors.New("빈 조건식")
 	}
@@ -843,6 +1614,7 @@ func evalConditionReader(expr string, defs []StringDef, hitsByID map[string][]St
 		hitsByID: hitsByID,
 		reader:   r,
 		fileSize: fileSize,
+		peCache:  peCache,
 	}
 	val, err := ev.parseOr()
 	if err != nil {
@@ -851,10 +1623,13 @@ func evalConditionReader(expr string, defs []StringDef, hitsByID map[string][]St
 	if ev.pos < len(ev.tokens) {
 		return false, fmt.Errorf("조건식에 해석되지 않은 토큰이 남아 있습니다: %q", ev.tokens[ev.pos])
 	}
+	if val.isStr {
+		return !val.undef && val.strVal != "", nil
+	}
 	return !val.undef && val.val != 0, nil
 }
 
-func tokenizeCondition(s string) []string {
+func tokenizeCondition(s string) ([]string, error) {
 	var toks []string
 	i := 0
 	n := len(s)
@@ -863,9 +1638,18 @@ func tokenizeCondition(s string) []string {
 			i++
 			continue
 		}
+		if s[i] == '"' {
+			end := findClosingQuote(s, i)
+			if end < 0 {
+				return nil, errors.New("조건식 문자열 따옴표가 닫히지 않았습니다")
+			}
+			toks = append(toks, s[i:end+1])
+			i = end + 1
+			continue
+		}
 		if i+1 < n {
 			two := s[i : i+2]
-			if two == "==" || two == "!=" || two == "<=" || two == ">=" {
+			if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == ".." {
 				toks = append(toks, two)
 				i += 2
 				continue
@@ -877,13 +1661,16 @@ func tokenizeCondition(s string) []string {
 			i++
 		default:
 			start := i
-			for i < n && !unicode.IsSpace(rune(s[i])) && !strings.ContainsRune("(),<>[]=!+-", rune(s[i])) {
+			for i < n && !unicode.IsSpace(rune(s[i])) && !strings.ContainsRune("(),<>[]=!+-\"", rune(s[i])) {
+				if s[i] == '.' && i+1 < n && s[i+1] == '.' {
+					break
+				}
 				i++
 			}
 			toks = append(toks, s[start:i])
 		}
 	}
-	return toks
+	return toks, nil
 }
 
 func (e *condEval) peek() string {
@@ -917,6 +1704,8 @@ func (e *condEval) parseOr() (condVal, error) {
 		rTrue := !right.undef && right.val != 0
 		if lTrue || rTrue {
 			left = condVal{val: 1}
+		} else if left.undef || right.undef {
+			left = condVal{undef: true}
 		} else {
 			left = condVal{val: 0}
 		}
@@ -935,12 +1724,14 @@ func (e *condEval) parseAnd() (condVal, error) {
 		if err != nil {
 			return condVal{}, err
 		}
-		lTrue := !left.undef && left.val != 0
-		rTrue := !right.undef && right.val != 0
-		if lTrue && rTrue {
-			left = condVal{val: 1}
-		} else {
+		lFalse := !left.undef && left.val == 0
+		rFalse := !right.undef && right.val == 0
+		if lFalse || rFalse {
 			left = condVal{val: 0}
+		} else if left.undef || right.undef {
+			left = condVal{undef: true}
+		} else {
+			left = condVal{val: 1}
 		}
 	}
 	return left, nil
@@ -958,10 +1749,8 @@ func (e *condEval) parseNot() (condVal, error) {
 		if err != nil {
 			return condVal{}, err
 		}
-		if v.undef {
-			return condVal{val: 0}, nil
-		}
-		if v.val == 0 {
+		// Per YARA semantics, undefined is falsy in boolean negation (not undefined == true).
+		if v.undef || v.val == 0 {
 			return condVal{val: 1}, nil
 		}
 		return condVal{val: 0}, nil
@@ -982,7 +1771,29 @@ func (e *condEval) parseComparison() (condVal, error) {
 			return condVal{}, err
 		}
 		if left.undef || right.undef {
-			return condVal{val: 0}, nil
+			return condVal{undef: true}, nil
+		}
+		if left.isStr || right.isStr {
+			if left.isStr != right.isStr {
+				if op == "!=" {
+					return condVal{val: 1}, nil
+				}
+				return condVal{val: 0}, nil
+			}
+			switch op {
+			case "==":
+				if left.strVal == right.strVal {
+					return condVal{val: 1}, nil
+				}
+				return condVal{val: 0}, nil
+			case "!=":
+				if left.strVal != right.strVal {
+					return condVal{val: 1}, nil
+				}
+				return condVal{val: 0}, nil
+			default:
+				return condVal{}, fmt.Errorf("문자열에는 %q 비교 연산자를 사용할 수 없습니다", op)
+			}
 		}
 		var res bool
 		switch op {
@@ -1035,10 +1846,11 @@ func (e *condEval) readBinaryInt(fn string, off int64) condVal {
 	if e.reader == nil || off < 0 || off >= e.fileSize {
 		return condVal{undef: true}
 	}
+	rem := e.fileSize - off
 	var buf [4]byte
 	switch fn {
 	case "uint8", "int8":
-		if off+1 > e.fileSize {
+		if rem < 1 {
 			return condVal{undef: true}
 		}
 		if n, _ := e.reader.ReadAt(buf[:1], off); n != 1 {
@@ -1049,7 +1861,7 @@ func (e *condEval) readBinaryInt(fn string, off int64) condVal {
 		}
 		return condVal{val: int64(buf[0])}
 	case "uint16", "int16", "uint16be", "int16be":
-		if off+2 > e.fileSize {
+		if rem < 2 {
 			return condVal{undef: true}
 		}
 		if n, _ := e.reader.ReadAt(buf[:2], off); n != 2 {
@@ -1066,7 +1878,7 @@ func (e *condEval) readBinaryInt(fn string, off int64) condVal {
 		}
 		return condVal{val: int64(u)}
 	case "uint32", "int32", "uint32be", "int32be":
-		if off+4 > e.fileSize {
+		if rem < 4 {
 			return condVal{undef: true}
 		}
 		if n, _ := e.reader.ReadAt(buf[:4], off); n != 4 {
@@ -1092,8 +1904,13 @@ func (e *condEval) parsePrimary() (condVal, error) {
 		return condVal{}, errors.New("조건식이 예기치 않게 종료되었습니다")
 	}
 	if tok == "-" {
+		if e.depth >= 64 {
+			return condVal{}, errors.New("조건식 중첩 한도(64단계)를 초과했습니다")
+		}
 		e.next()
+		e.depth++
 		v, err := e.parsePrimary()
+		e.depth--
 		if err != nil {
 			return condVal{}, err
 		}
@@ -1147,7 +1964,7 @@ func (e *condEval) parsePrimary() (condVal, error) {
 		}
 	}
 
-	// Quantified expressions: "all of them", "any of ($a, $b)", "2 of them", "none of them"
+	// Quantified expressions: "all of them", "any of ($a, $b)", "2 of them in (0..1024)", "any of them at 0"
 	if e.pos+1 < len(e.tokens) && strings.EqualFold(e.tokens[e.pos+1], "of") {
 		quant := e.next()
 		e.next() // consume "of"
@@ -1155,9 +1972,25 @@ func (e *condEval) parsePrimary() (condVal, error) {
 		if err != nil {
 			return condVal{}, err
 		}
+		hasAt, atVal, hasIn, inLo, inHi, rErr := e.parseOptionalLocationClause()
+		if rErr != nil {
+			return condVal{}, rErr
+		}
+		if (hasAt && atVal.undef) || (hasIn && (inLo.undef || inHi.undef)) {
+			return condVal{undef: true}, nil
+		}
 		matchedCnt := 0
 		for _, id := range targetIDs {
-			if len(e.hitsByID[id]) > 0 {
+			hits := e.hitsByID[id]
+			if hasAt {
+				if hasHitAt(hits, atVal.val) {
+					matchedCnt++
+				}
+			} else if hasIn {
+				if countHitsInRange(hits, inLo.val, inHi.val) > 0 {
+					matchedCnt++
+				}
+			} else if len(hits) > 0 {
 				matchedCnt++
 			}
 		}
@@ -1190,6 +2023,17 @@ func (e *condEval) parsePrimary() (condVal, error) {
 	}
 
 	e.next()
+	if strings.HasPrefix(tok, "\"") && strings.HasSuffix(tok, "\"") && len(tok) >= 2 {
+		dec, err := unescapeYARAString(tok[1 : len(tok)-1])
+		if err != nil {
+			return condVal{}, err
+		}
+		return condVal{isStr: true, strVal: string(dec)}, nil
+	}
+	if strings.HasPrefix(low, "pe.") {
+		return e.evalPEModuleExpr(low)
+	}
+
 	switch low {
 	case "true":
 		return condVal{val: 1}, nil
@@ -1200,30 +2044,79 @@ func (e *condEval) parsePrimary() (condVal, error) {
 	}
 
 	if strings.HasPrefix(tok, "$") {
-		if len(e.hitsByID[tok]) > 0 {
+		hits := e.hitsByID[tok]
+		hasAt, atVal, hasIn, inLo, inHi, rErr := e.parseOptionalLocationClause()
+		if rErr != nil {
+			return condVal{}, rErr
+		}
+		if hasAt {
+			if atVal.undef {
+				return condVal{undef: true}, nil
+			}
+			if hasHitAt(hits, atVal.val) {
+				return condVal{val: 1}, nil
+			}
+			return condVal{val: 0}, nil
+		}
+		if hasIn {
+			if inLo.undef || inHi.undef {
+				return condVal{undef: true}, nil
+			}
+			if countHitsInRange(hits, inLo.val, inHi.val) > 0 {
+				return condVal{val: 1}, nil
+			}
+			return condVal{val: 0}, nil
+		}
+		if len(hits) > 0 {
 			return condVal{val: 1}, nil
 		}
 		return condVal{val: 0}, nil
 	}
 	if strings.HasPrefix(tok, "#") {
 		id := "$" + tok[1:]
-		return condVal{val: int64(len(e.hitsByID[id]))}, nil
+		hits := e.hitsByID[id]
+		if strings.EqualFold(e.peek(), "in") {
+			lo, hi, rErr := e.parseInRangeClause()
+			if rErr != nil {
+				return condVal{}, rErr
+			}
+			if lo.undef || hi.undef {
+				return condVal{undef: true}, nil
+			}
+			return condVal{val: int64(countHitsInRange(hits, lo.val, hi.val))}, nil
+		}
+		return condVal{val: int64(len(hits))}, nil
 	}
 	if strings.HasPrefix(tok, "@") {
 		id := "$" + tok[1:]
-		idx := 1
+		idx := int64(1)
+		idxUndef := false
 		if e.peek() == "[" {
-			e.next()
-			numStr := e.next()
-			if e.peek() == "]" {
-				e.next()
+			if e.depth >= 64 {
+				return condVal{}, errors.New("조건식 중첩 한도(64단계)를 초과했습니다")
 			}
-			if n, err := strconv.Atoi(numStr); err == nil && n >= 1 {
-				idx = n
+			e.next() // '['
+			e.depth++
+			idxVal, err := e.parseAddSub()
+			e.depth--
+			if err != nil {
+				return condVal{}, err
+			}
+			if e.peek() != "]" {
+				return condVal{}, fmt.Errorf("%s[...] 닫는 대괄호 ']'가 누락되었습니다", tok)
+			}
+			e.next() // ']'
+			if idxVal.undef || idxVal.val < 1 {
+				idxUndef = true
+			} else {
+				idx = idxVal.val
 			}
 		}
+		if idxUndef {
+			return condVal{undef: true}, nil
+		}
 		hits := e.hitsByID[id]
-		if idx <= len(hits) {
+		if idx >= 1 && idx <= int64(len(hits)) {
 			return condVal{val: int64(hits[idx-1].Offset)}, nil
 		}
 		return condVal{undef: true}, nil
@@ -1250,26 +2143,287 @@ func (e *condEval) parseStringSet() ([]string, error) {
 	}
 	e.next() // '('
 	var ids []string
+	seen := make(map[string]bool)
+	addID := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
 	for e.peek() != "" && e.peek() != ")" {
 		item := e.next()
 		if item == "," {
 			continue
 		}
+		if !strings.HasPrefix(item, "$") {
+			return nil, fmt.Errorf("'of (...)' 목록에 잘못된 문자열 항목: %q", item)
+		}
 		if strings.HasSuffix(item, "*") {
 			prefix := strings.TrimSuffix(item, "*")
 			for _, d := range e.defs {
 				if strings.HasPrefix(d.ID, prefix) {
-					ids = append(ids, d.ID)
+					addID(d.ID)
 				}
 			}
 		} else {
-			ids = append(ids, item)
+			addID(item)
 		}
 	}
-	if e.peek() == ")" {
-		e.next()
+	if e.peek() != ")" {
+		return nil, errors.New("'of (...)' 닫는 괄호 ')'가 누락되었습니다")
 	}
+	e.next()
 	return ids, nil
+}
+
+func hasHitAt(hits []StringHit, off int64) bool {
+	for _, h := range hits {
+		if int64(h.Offset) == off {
+			return true
+		}
+	}
+	return false
+}
+
+func countHitsInRange(hits []StringHit, lo, hi int64) int {
+	if lo > hi {
+		return 0
+	}
+	cnt := 0
+	for _, h := range hits {
+		o := int64(h.Offset)
+		if o >= lo && o <= hi {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (e *condEval) parseInRangeClause() (condVal, condVal, error) {
+	if e.depth >= 64 {
+		return condVal{}, condVal{}, errors.New("조건식 중첩 한도(64단계)를 초과했습니다")
+	}
+	e.next() // consume "in"
+	if e.peek() != "(" {
+		return condVal{}, condVal{}, errors.New("'in' 뒤에 '(시작..끝)' 범위가 필요합니다")
+	}
+	e.next() // '('
+	e.depth++
+	lo, err := e.parseAddSub()
+	if err != nil {
+		e.depth--
+		return condVal{}, condVal{}, err
+	}
+	if e.peek() != ".." {
+		e.depth--
+		return condVal{}, condVal{}, errors.New("'in (...)' 범위 구분자 '..'가 누락되었습니다")
+	}
+	e.next() // '..'
+	hi, err := e.parseAddSub()
+	e.depth--
+	if err != nil {
+		return condVal{}, condVal{}, err
+	}
+	if e.peek() != ")" {
+		return condVal{}, condVal{}, errors.New("'in (...)' 닫는 괄호 ')'가 누락되었습니다")
+	}
+	e.next() // ')'
+	return lo, hi, nil
+}
+
+func (e *condEval) parseOptionalLocationClause() (hasAt bool, atVal condVal, hasIn bool, inLo condVal, inHi condVal, err error) {
+	if strings.EqualFold(e.peek(), "at") {
+		if e.depth >= 64 {
+			return false, condVal{}, false, condVal{}, condVal{}, errors.New("조건식 중첩 한도(64단계)를 초과했습니다")
+		}
+		e.next() // consume "at"
+		e.depth++
+		v, aerr := e.parseAddSub()
+		e.depth--
+		if aerr != nil {
+			return false, condVal{}, false, condVal{}, condVal{}, aerr
+		}
+		return true, v, false, condVal{}, condVal{}, nil
+	}
+	if strings.EqualFold(e.peek(), "in") {
+		lo, hi, ierr := e.parseInRangeClause()
+		if ierr != nil {
+			return false, condVal{}, false, condVal{}, condVal{}, ierr
+		}
+		return false, condVal{}, true, lo, hi, nil
+	}
+	return false, condVal{}, false, condVal{}, condVal{}, nil
+}
+
+func (e *condEval) parseStringArgs(fnName string, minArgs, maxArgs int) ([]string, error) {
+	if e.peek() != "(" {
+		return nil, fmt.Errorf("%s(...) 여는 괄호 '('가 필요합니다", fnName)
+	}
+	e.next() // '('
+	var args []string
+	for e.peek() != "" && e.peek() != ")" {
+		tok := e.next()
+		if !strings.HasPrefix(tok, "\"") || !strings.HasSuffix(tok, "\"") || len(tok) < 2 {
+			return nil, fmt.Errorf("%s(...) 인자는 문자열 리터럴이어야 합니다: %q", fnName, tok)
+		}
+		dec, err := unescapeYARAString(tok[1 : len(tok)-1])
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, string(dec))
+		if e.peek() == "," {
+			e.next()
+			continue
+		}
+		break
+	}
+	if e.peek() != ")" {
+		return nil, fmt.Errorf("%s(...) 닫는 괄호 ')'가 누락되었습니다", fnName)
+	}
+	e.next() // ')'
+	if len(args) < minArgs || len(args) > maxArgs {
+		return nil, fmt.Errorf("%s(...) 인자 개수가 올바르지 않습니다 (허용: %d~%d, 입력: %d)", fnName, minArgs, maxArgs, len(args))
+	}
+	return args, nil
+}
+
+func (e *condEval) evalPEModuleExpr(low string) (condVal, error) {
+	tbl := e.peCache.get()
+	switch low {
+	case "pe.is_pe":
+		if tbl != nil {
+			return condVal{val: 1}, nil
+		}
+		return condVal{val: 0}, nil
+	case "pe.machine":
+		if tbl == nil {
+			return condVal{undef: true}, nil
+		}
+		return condVal{val: int64(tbl.Machine)}, nil
+	case "pe.number_of_sections":
+		if tbl == nil {
+			return condVal{undef: true}, nil
+		}
+		return condVal{val: int64(len(tbl.Sections))}, nil
+	case "pe.timestamp":
+		if tbl == nil {
+			return condVal{undef: true}, nil
+		}
+		return condVal{val: int64(tbl.TimeDateStamp)}, nil
+	case "pe.entry_point":
+		if tbl == nil {
+			return condVal{undef: true}, nil
+		}
+		if off, ok := tbl.RVAToFileOffset(uint64(tbl.EntryPointRVA), e.fileSize); ok {
+			return condVal{val: off}, nil
+		}
+		return condVal{undef: true}, nil
+	case "pe.entry_point_rva":
+		if tbl == nil {
+			return condVal{undef: true}, nil
+		}
+		return condVal{val: int64(tbl.EntryPointRVA)}, nil
+	case "pe.is_64bit", "pe.is_32bit":
+		if e.peek() != "(" {
+			return condVal{}, fmt.Errorf("%s() 호출 괄호가 필요합니다", low)
+		}
+		e.next()
+		if e.peek() != ")" {
+			return condVal{}, fmt.Errorf("%s() 닫는 괄호 ')'가 누락되었습니다", low)
+		}
+		e.next()
+		if tbl == nil {
+			return condVal{val: 0}, nil
+		}
+		if (low == "pe.is_64bit" && tbl.Is64) || (low == "pe.is_32bit" && !tbl.Is64) {
+			return condVal{val: 1}, nil
+		}
+		return condVal{val: 0}, nil
+	case "pe.imports":
+		args, err := e.parseStringArgs("pe.imports", 1, 2)
+		if err != nil {
+			return condVal{}, err
+		}
+		if tbl == nil {
+			return condVal{val: 0}, nil
+		}
+		wantDLL := args[0]
+		wantFunc := ""
+		if len(args) == 2 {
+			wantFunc = args[1]
+		}
+		for _, dll := range tbl.DLLs {
+			if !strings.EqualFold(dll.Name, wantDLL) {
+				continue
+			}
+			if wantFunc == "" {
+				return condVal{val: 1}, nil
+			}
+			for _, fn := range dll.Functions {
+				if !fn.IsOrdinal && strings.EqualFold(fn.Name, wantFunc) {
+					return condVal{val: 1}, nil
+				}
+			}
+		}
+		return condVal{val: 0}, nil
+	case "pe.exports":
+		args, err := e.parseStringArgs("pe.exports", 1, 1)
+		if err != nil {
+			return condVal{}, err
+		}
+		if tbl == nil {
+			return condVal{val: 0}, nil
+		}
+		for _, ex := range tbl.Exports {
+			if strings.EqualFold(ex.Name, args[0]) {
+				return condVal{val: 1}, nil
+			}
+		}
+		return condVal{val: 0}, nil
+	case "pe.sections":
+		if e.peek() != "[" {
+			return condVal{}, errors.New("pe.sections 뒤에 '[인덱스]'가 필요합니다")
+		}
+		if e.depth >= 64 {
+			return condVal{}, errors.New("조건식 중첩 한도(64단계)를 초과했습니다")
+		}
+		e.next() // '['
+		e.depth++
+		idxVal, err := e.parseAddSub()
+		e.depth--
+		if err != nil {
+			return condVal{}, err
+		}
+		if e.peek() != "]" {
+			return condVal{}, errors.New("pe.sections[...] 닫는 대괄호 ']'가 누락되었습니다")
+		}
+		e.next() // ']'
+		prop := strings.ToLower(e.next())
+		switch prop {
+		case ".name", ".raw_data_size", ".raw_data_offset", ".virtual_size", ".virtual_address", ".characteristics":
+		default:
+			return condVal{}, fmt.Errorf("지원하지 않는 pe.sections 속성: %q", prop)
+		}
+		if tbl == nil || idxVal.undef || idxVal.val < 0 || idxVal.val >= int64(len(tbl.Sections)) {
+			return condVal{undef: true}, nil
+		}
+		sec := tbl.Sections[idxVal.val]
+		switch prop {
+		case ".name":
+			return condVal{isStr: true, strVal: sec.Name}, nil
+		case ".raw_data_size":
+			return condVal{val: int64(sec.RawSize)}, nil
+		case ".raw_data_offset":
+			return condVal{val: int64(sec.RawOffset)}, nil
+		case ".virtual_size":
+			return condVal{val: int64(sec.VirtualSize)}, nil
+		case ".virtual_address":
+			return condVal{val: int64(sec.VirtualAddress)}, nil
+		case ".characteristics":
+			return condVal{val: int64(sec.Characteristics)}, nil
+		}
+	}
+	return condVal{}, fmt.Errorf("지원하지 않는 pe 모듈 속성/함수: %q", low)
 }
 
 // --- Helpers ---
@@ -1314,11 +2468,13 @@ func prevNonSpaceByte(s string, idx int) byte {
 func stripComments(s string) string {
 	var out strings.Builder
 	inQuote := false
+	var lastNonWS byte
 	i := 0
 	for i < len(s) {
 		if s[i] == '"' && !isEscapedAt(s, i) {
 			inQuote = !inQuote
 			out.WriteByte(s[i])
+			lastNonWS = '"'
 			i++
 			continue
 		}
@@ -1330,19 +2486,33 @@ func stripComments(s string) string {
 		}
 		if !inQuote && i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
 			i += 2
+			wroteNL := false
 			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				if s[i] == '\n' {
+					out.WriteByte('\n')
+					wroteNL = true
+				}
 				i++
 			}
-			i += 2
+			if !wroteNL {
+				out.WriteByte(' ')
+			}
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				i = len(s)
+			}
 			continue
 		}
 		// Preserve YARA regex literals ($id = /.../i) verbatim so internal // or /* isn't stripped.
-		if !inQuote && s[i] == '/' && prevNonSpaceByte(s, i) == '=' {
+		if !inQuote && s[i] == '/' && lastNonWS == '=' {
 			out.WriteByte(s[i])
+			lastNonWS = '/'
 			i++
 			for i < len(s) && s[i] != '\n' {
 				out.WriteByte(s[i])
 				if s[i] == '/' && !isEscapedAt(s, i) {
+					lastNonWS = '/'
 					i++
 					break
 				}
@@ -1351,6 +2521,9 @@ func stripComments(s string) string {
 			continue
 		}
 		out.WriteByte(s[i])
+		if s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+			lastNonWS = s[i]
+		}
 		i++
 	}
 	return out.String()
@@ -1382,6 +2555,14 @@ func findMatchingBrace(s string, openIdx int) (int, error) {
 		if inQuote {
 			continue
 		}
+		if s[i] == '/' && prevNonSpaceByte(s, i) == '=' {
+			end := findClosingRegex(s, i)
+			if end < 0 {
+				return -1, errors.New("정규식 리터럴의 닫는 '/'가 누락되었습니다")
+			}
+			i = end
+			continue
+		}
 		if s[i] == '{' {
 			depth++
 		} else if s[i] == '}' {
@@ -1409,6 +2590,9 @@ func findClosingQuote(s string, openIdx int) int {
 
 func findClosingRegex(s string, openIdx int) int {
 	for i := openIdx + 1; i < len(s); i++ {
+		if s[i] == '\n' {
+			return -1
+		}
 		if s[i] == '\\' {
 			i++
 			continue

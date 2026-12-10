@@ -227,3 +227,132 @@ func TestTemplateChecksumLargePieceTableZeroMaterialization(t *testing.T) {
 		t.Fatalf("expected 0 full buffer materializations on 8MB+ template checksum, got %d", buf.MaterializeCount())
 	}
 }
+
+func TestPhase5TemplateScriptAndPEFixes(t *testing.T) {
+	// 1. Script VM: UTF-8 BOM, leading-zero decimal "08", else if, nested repeat _i,
+	//    short-circuit &&/||, type-safe "" == 123, numeric array u32[2], EOF truncation in while(!eof())
+	script := "\xEF\xBB\xBF" + `
+		name "VM_EDGE_TEST";
+		endian little;
+		u32[2] nums;
+		let dec08 = 08;
+		let sc1 = 0 && (1 / 0);
+		let sc2 = 1 || (1 / 0);
+		let badEq = "" == 123;
+		let branch = 0;
+		if (dec08 == 7) {
+			branch = 1;
+		} else if (dec08 == 8 && sc1 == 0 && sc2 == 1 && badEq == 0) {
+			branch = 2;
+		} else {
+			branch = 3;
+		}
+		let outerSum = 0;
+		repeat(3) {
+			repeat(2) {
+				let tmp = _i;
+			}
+			outerSum = outerSum + _i;
+		}
+		while (!eof()) {
+			u32 trailing_word;
+		}
+		if (branch == 2 && outerSum == 3) {
+			seek(0);
+			u8 ok_marker;
+		}
+	`
+	// 10 bytes: 2*u32 (8B) + 2 leftover bytes (truncated u32 at EOF must terminate while(!eof()) cleanly!)
+	raw := []byte{1, 0, 0, 0, 2, 0, 0, 0, 0xAA, 0xBB}
+	_, fields, err := ParseScriptTemplate(script, raw)
+	if err != nil {
+		t.Fatalf("ParseScriptTemplate failed: %v", err)
+	}
+	foundArr, foundOK := false, false
+	for _, f := range fields {
+		if f.Name == "nums" && f.Size == 8 && f.TypeName == "u32[2]" {
+			foundArr = true
+		}
+		if f.Name == "ok_marker" {
+			foundOK = true
+		}
+	}
+	if !foundArr || !foundOK {
+		t.Fatalf("expected u32[2] array (%v) and ok_marker (%v); fields=%+v", foundArr, foundOK, fields)
+	}
+
+	// 2. Undefined function in script must return error
+	if _, _, err := ParseScriptTemplate(`let x = no_such_fn(1);`, raw); err == nil {
+		t.Error("expected error for undefined function call in script")
+	}
+
+	// 3. Loop running exactly 2048 iterations must succeed (no off-by-one)
+	loop2048 := `let c = 0; while (c < 2048) { c = c + 1; }`
+	if _, _, err := ParseScriptTemplate(loop2048, raw); err != nil {
+		t.Errorf("exact 2048-iteration while loop should succeed, got: %v", err)
+	}
+
+	// 4. JSON template: 8MB+ footer field beyond 64KB header slice + "eof - 4" + strict undefined var
+	jsonFooter := `{
+		"name": "FOOTER_CRC_TEST",
+		"endian": "le",
+		"fields": [
+			{ "name": "magic", "type": "ascii", "offset": 0, "length": 4 },
+			{ "name": "footer_crc", "type": "uint32", "offset": 8388604 }
+		],
+		"checksums": [
+			{ "field": "footer_crc", "algorithm": "CRC-32", "start": 0, "end": "eof - 4", "exclude_self": true },
+			{ "field": "footer_crc", "algorithm": "CRC-32", "start": 0, "length": "typo_var + 4", "exclude_self": true }
+		]
+	}`
+	head64K := make([]byte, 64*1024)
+	copy(head64K[:4], "BIG!")
+	_, _, specs, err := ParseTemplateAutoWithChecksums([]byte(jsonFooter), head64K, 8388608)
+	if err != nil || len(specs) != 2 {
+		t.Fatalf("expected 2 footer specs, got %d (err=%v)", len(specs), err)
+	}
+	if specs[0].DeclError != "" || specs[0].FieldOffset != 8388604 || specs[0].RangeLength != 8388604 {
+		t.Fatalf("unexpected footer checksum spec[0]: %+v", specs[0])
+	}
+	if specs[1].DeclError == "" {
+		t.Fatalf("expected DeclError for undefined variable 'typo_var' in spec[1], got %+v", specs[1])
+	}
+
+	// 5. PE RVAToFileOffset(0, ...) == false and off == fileSize == false
+	tbl := &PEImportTable{
+		SizeOfHeaders: 0x400,
+		Sections: []PESectionInfo{
+			{Name: ".text", VirtualAddress: 0x1000, VirtualSize: 0x200, RawOffset: 0x400, RawSize: 0x200},
+		},
+	}
+	if _, ok := tbl.RVAToFileOffset(0, 0x1000); ok {
+		t.Error("RVAToFileOffset(0) must return false")
+	}
+	if _, ok := tbl.RVAToFileOffset(0x1100, 0x500); ok {
+		t.Error("RVAToFileOffset with off == fileSize must return false")
+	}
+
+	// 6. Registry Hive HCELL_NIL (0xFFFFFFFF) & ELF64 64-byte header size
+	reg := make([]byte, 64)
+	copy(reg[0:4], "regf")
+	binary.LittleEndian.PutUint32(reg[36:40], 0xFFFFFFFF)
+	regFields := ParseBuffer(reg)
+	foundNil := false
+	for _, f := range regFields {
+		if f.Name == "root_cell_offset" && f.ValueStr == "0xFFFFFFFF (HCELL_NIL / Unset)" {
+			foundNil = true
+		}
+	}
+	if !foundNil {
+		t.Errorf("expected HCELL_NIL label for 0xFFFFFFFF root_cell_offset, got %+v", regFields)
+	}
+
+	elf64 := make([]byte, 64)
+	copy(elf64[0:4], []byte{0x7F, 'E', 'L', 'F'})
+	elf64[4] = 2
+	elf64[5] = 1
+	elfFields := ParseBuffer(elf64)
+	if len(elfFields) == 0 || elfFields[0].Size != 64 {
+		t.Errorf("expected ELF64 header size 64, got %+v", elfFields)
+	}
+}

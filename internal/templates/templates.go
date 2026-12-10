@@ -54,6 +54,13 @@ type CustomChecksumSchema struct {
 	ExcludeSelf *bool  `json:"exclude_self,omitempty"`
 	Endian      string `json:"endian,omitempty"` // "le" or "be" (defaults to template endian)
 	ReadOnly    bool   `json:"readonly,omitempty"`
+	// Optional Rocksoft custom CRC parameters (when algorithm is "crc-custom" / "custom-crc")
+	CRCWidth int   `json:"crc_width,omitempty"` // 8, 16, 32, or 64 bits
+	Poly     any   `json:"poly,omitempty"`      // uint64 or hex/expr string
+	Init     any   `json:"init,omitempty"`      // uint64 or hex/expr string
+	XorOut   any   `json:"xorout,omitempty"`    // uint64 or hex/expr string
+	RefIn    *bool `json:"refin,omitempty"`
+	RefOut   *bool `json:"refout,omitempty"`
 }
 
 // LoadCustomJSONTemplate reads a user JSON template file and evaluates it against data.
@@ -190,6 +197,34 @@ func ParseBuffer(data []byte) []Field {
 		return parseRegistryHive(data)
 	case bytes.HasPrefix(data, []byte("EFI PART")) && len(data) >= 92:
 		return parseGPTHeaderAt(data, 0)
+	case bytes.HasPrefix(data, []byte{0x0A, 0x0D, 0x0D, 0x0A}) && len(data) >= 28:
+		return parsePCAPNG(data)
+	case len(data) >= 24 && (bytes.HasPrefix(data, []byte{0xD4, 0xC3, 0xB2, 0xA1}) ||
+		bytes.HasPrefix(data, []byte{0xA1, 0xB2, 0xC3, 0xD4}) ||
+		bytes.HasPrefix(data, []byte{0x4D, 0x3C, 0xB2, 0xA1}) ||
+		bytes.HasPrefix(data, []byte{0xA1, 0xB2, 0x3C, 0x4D})):
+		return parsePCAP(data)
+	case len(data) >= 76 && bytes.Equal(data[0:20], []byte{0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}):
+		return parseWindowsLNK(data)
+	case (len(data) >= 8 && bytes.HasPrefix(data, []byte{'M', 'A', 'M', 0x04})) ||
+		(len(data) >= 84 && bytes.Equal(data[4:8], []byte("SCCA"))):
+		return parseWindowsPrefetch(data)
+	case len(data) >= 28 && (bytes.HasPrefix(data, []byte{0xFE, 0xED, 0xFA, 0xCE}) ||
+		bytes.HasPrefix(data, []byte{0xCE, 0xFA, 0xED, 0xFE}) ||
+		bytes.HasPrefix(data, []byte{0xFE, 0xED, 0xFA, 0xCF}) ||
+		bytes.HasPrefix(data, []byte{0xCF, 0xFA, 0xED, 0xFE}) ||
+		bytes.HasPrefix(data, []byte{0xCA, 0xFE, 0xBA, 0xBE})):
+		return parseMachO(data)
+	case bytes.HasPrefix(data, []byte("%PDF-")) && len(data) >= 16:
+		return parsePDF(data)
+	case len(data) >= 16 && bytes.Equal(data[4:8], []byte("ftyp")):
+		return parseMP4BMFF(data)
+	case len(data) >= 112 && bytes.HasPrefix(data, []byte("dex\n")) && data[7] == 0x00:
+		return parseAndroidDEX(data)
+	case len(data) >= 8 && bytes.HasPrefix(data, []byte{0x00, 'a', 's', 'm'}):
+		return parseWASM(data)
+	case isValidASN1DER(data):
+		return ParseASN1DER(data)
 	case len(data) >= 512 && data[510] == 0x55 && data[511] == 0xAA:
 		return parseMBRAndOptionalGPT(data)
 	default:
@@ -319,6 +354,7 @@ func parsePEMZ(data []byte) []Field {
 				Field{"IMAGE_OPTIONAL_HEADER", fmt.Sprintf("OptHdr[%d]", optSize), optOff, optSize, magicLabel, 0xFF56B6C2, 0},
 				Field{"AddressOfEntryPoint", "uint32 (RVA)", optOff + 16, 4, fmt.Sprintf("0x%08X", epRVA), 0xFFE5A93C, 1},
 			)
+			fields = appendPEAuthenticodeFields(fields, data, optOff, optSize, optMagic == 0x20B)
 		}
 
 		// All PE Section Headers (40 bytes each)
@@ -354,31 +390,45 @@ func parsePEMZ(data []byte) []Field {
 
 func parseELF(data []byte) []Field {
 	bits := "32-bit"
+	is64 := false
+	hdrSz := 52
 	if data[4] == 2 {
 		bits = "64-bit"
+		is64 = true
+		if len(data) >= 64 {
+			hdrSz = 64
+		}
 	}
 	endian := "Little Endian"
+	var bo binary.ByteOrder = binary.LittleEndian
 	if data[5] == 2 {
 		endian = "Big Endian"
+		bo = binary.BigEndian
 	}
-	return []Field{
-		{"ELF_HEADER", "Elf_Ehdr", 0, 52, fmt.Sprintf("ELF %s (%s)", bits, endian), 0xFFE5A93C, 0},
+	fields := []Field{
+		{"ELF_HEADER", "Elf_Ehdr", 0, hdrSz, fmt.Sprintf("ELF %s (%s)", bits, endian), 0xFFE5A93C, 0},
 		{"e_ident[EI_MAG]", "char[4]", 0, 4, "'\\x7FELF'", 0xFFE5A93C, 1},
 		{"e_ident[EI_CLASS]", "uint8", 4, 1, bits, 0xFF4A90E2, 1},
 		{"e_ident[EI_DATA]", "uint8", 5, 1, endian, 0xFF4A90E2, 1},
 	}
+	return appendELFDynamicGotPltFields(fields, data, is64, bo)
 }
 
 func parsePNG(data []byte) []Field {
-	w := binary.BigEndian.Uint32(data[16:20])
-	h := binary.BigEndian.Uint32(data[20:24])
-	depth := data[24]
 	fields := []Field{
 		{"PNG_SIGNATURE", "uint8[8]", 0, 8, "89 50 4E 47 0D 0A 1A 0A", 0xFFE5A93C, 0},
-		{"IHDR_CHUNK", "PNG_IHDR[25]", 8, 25, fmt.Sprintf("%dx%d (%d-bit)", w, h, depth), 0xFF4A90E2, 0},
-		{"width", "uint32_be", 16, 4, fmt.Sprintf("%d px", w), 0xFF4A90E2, 1},
-		{"height", "uint32_be", 20, 4, fmt.Sprintf("%d px", h), 0xFF4A90E2, 1},
-		{"bit_depth", "uint8", 24, 1, fmt.Sprintf("%d bpp", depth), 0xFF98C379, 1},
+	}
+	hasValidIHDR := len(data) >= 33 && binary.BigEndian.Uint32(data[8:12]) == 13 && bytes.Equal(data[12:16], []byte("IHDR"))
+	if hasValidIHDR {
+		w := binary.BigEndian.Uint32(data[16:20])
+		h := binary.BigEndian.Uint32(data[20:24])
+		depth := data[24]
+		fields = append(fields,
+			Field{"IHDR_CHUNK", "PNG_IHDR[25]", 8, 25, fmt.Sprintf("%dx%d (%d-bit)", w, h, depth), 0xFF4A90E2, 0},
+			Field{"width", "uint32_be", 16, 4, fmt.Sprintf("%d px", w), 0xFF4A90E2, 1},
+			Field{"height", "uint32_be", 20, 4, fmt.Sprintf("%d px", h), 0xFF4A90E2, 1},
+			Field{"bit_depth", "uint8", 24, 1, fmt.Sprintf("%d bpp", depth), 0xFF98C379, 1},
+		)
 	}
 	// Walk all PNG chunks (up to 48 chunks)
 	off := 8
@@ -390,7 +440,7 @@ func parsePNG(data []byte) []Field {
 		}
 		cLen := int(cLenU32)
 		totalChunk := 12 + cLen
-		if off > 8 {
+		if !(hasValidIHDR && off == 8) {
 			fields = append(fields, Field{
 				Name:     fmt.Sprintf("CHUNK '%s'", cType),
 				TypeName: "PNG_Chunk",
@@ -534,7 +584,7 @@ func parseEVTX(data []byte) []Field {
 		{"next_record_id", "uint64", 24, 8, fmt.Sprintf("%d", nextRecID), 0xFF98C379, 1},
 		{"header_size", "uint32", 32, 4, fmt.Sprintf("%d B (Block %d B)", hdrSize, hdrBlkSz), 0xFF56B6C2, 1},
 		{"version", "uint16[2]", 36, 4, fmt.Sprintf("%d.%d", majVer, minVer), 0xFF56B6C2, 1},
-		{"number_of_chunks", "uint16", 42, 2, fmt.Sprintf("%d (Est. %d B)", numChunks, int(hdrBlkSz)+int(numChunks)*65536), 0xFFD19A66, 1},
+		{"number_of_chunks", "uint16", 42, 2, fmt.Sprintf("%d (Est. %d B)", numChunks, uint64(hdrBlkSz)+uint64(numChunks)*65536), 0xFFD19A66, 1},
 		{"file_flags", "uint32", 120, 4, fmt.Sprintf("0x%08X (%s)", flags, flagDesc), 0xFFE06C75, 1},
 		{"header_crc32", "uint32", 124, 4, fmt.Sprintf("0x%08X", crc), 0xFFD19A66, 1},
 	}
@@ -560,13 +610,18 @@ func parseRegistryHive(data []byte) []Field {
 		syncState = "DIRTY/UNSYNCED"
 	}
 
+	rootCellDesc := fmt.Sprintf("0x%X (File 0x%X)", rootCell, uint64(0x1000)+uint64(rootCell))
+	if rootCell == 0xFFFFFFFF {
+		rootCellDesc = "0xFFFFFFFF (HCELL_NIL / Unset)"
+	}
+
 	return []Field{
 		{"REGISTRY_HIVE_HEADER", "HBASE_BLOCK[64]", 0, 64, fmt.Sprintf("v%d.%d, %s, LastWrite %s", majVer, minVer, syncState, tsStr), 0xFFE5A93C, 0},
 		{"signature", "char[4]", 0, 4, "'regf'", 0xFFE5A93C, 1},
 		{"sequence_numbers", "uint32[2]", 4, 8, fmt.Sprintf("Primary=%d, Secondary=%d (%s)", seq1, seq2, syncState), 0xFF4A90E2, 1},
 		{"last_written_filetime", "FILETIME", 12, 8, tsStr, 0xFF98C379, 1},
 		{"version", "uint32[2]", 20, 8, fmt.Sprintf("%d.%d", majVer, minVer), 0xFF56B6C2, 1},
-		{"root_cell_offset", "uint32", 36, 4, fmt.Sprintf("0x%X (File 0x%X)", rootCell, 0x1000+rootCell), 0xFFD19A66, 1},
+		{"root_cell_offset", "uint32", 36, 4, rootCellDesc, 0xFFD19A66, 1},
 		{"hive_bins_data_size", "uint32", 40, 4, fmt.Sprintf("%d B (0x%X)", binsSize, binsSize), 0xFF4A90E2, 1},
 	}
 }

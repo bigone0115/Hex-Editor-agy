@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -9,13 +10,16 @@ import (
 
 const (
 	shtSymtab = 2
+	shtStrtab = 3
 	shtRela   = 4
 	shtRel    = 9
 	shtDynsym = 11
 
 	maxStructELFSymbolsPerTable = 2048
 	maxStructELFRelocsPerTable  = 2048
-	maxELFStrTabBytes           = 2 * 1024 * 1024 // 2 MB cap for symbol string tables
+	maxStructELFSymbolsTotal    = 8192
+	maxStructELFRelocsTotal     = 8192
+	maxELFStrTabBytes           = 2 * 1024 * 1024 // 2 MB cap per unique string table
 )
 
 type elfSecMeta struct {
@@ -36,13 +40,23 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 	var warnings []string
 	partial := false
 
-	// Cache parsed symbol names per symtab section index so relocation entries can resolve symbol names.
+	// Cache parsed symbol names per symtab section index so relocation entries can resolve symbol names,
+	// and cache loaded SHT_STRTAB slices by section index to prevent multi-GB OOM DoS.
 	symNamesBySec := make(map[int][]string)
+	strtabCache := make(map[uint32][]byte)
+	strtabFailed := make(map[uint32]bool)
+	totalSymbolsEmitted := uint64(0)
+	totalRelocsEmitted := uint64(0)
 
 	// Pass 1: Symbol tables (SHT_SYMTAB, SHT_DYNSYM)
 	for _, sec := range secs {
 		if sec.shType != shtSymtab && sec.shType != shtDynsym {
 			continue
+		}
+		if totalSymbolsEmitted >= maxStructELFSymbolsTotal {
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("ELF 전체 심볼 상한(%d)에 도달해 추가 심볼 테이블 '%s'을 생략했습니다", maxStructELFSymbolsTotal, sec.name))
+			break
 		}
 		minEnt := uint64(16)
 		if is64 {
@@ -63,17 +77,25 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 			warnings = append(warnings, fmt.Sprintf("ELF 심볼 섹션 '%s'에 잘린 엔트리가 있어 완전한 엔트리만 분석했습니다", sec.name))
 		}
 
-		// Load linked string table safely via sh_link
+		// Load linked SHT_STRTAB safely via sh_link with caching
 		var strtab []byte
 		strtabValid := false
-		if int(sec.link) < len(secs) {
+		if cached, ok := strtabCache[sec.link]; ok {
+			strtab = cached
+			strtabValid = true
+		} else if !strtabFailed[sec.link] && uint64(sec.link) < uint64(len(secs)) {
 			ls := secs[sec.link]
-			if ls.size > 0 && ls.size <= maxELFStrTabBytes && ls.offset <= uint64(size) && ls.size <= uint64(size)-ls.offset {
+			if ls.shType == shtStrtab && ls.size > 0 && ls.size <= maxELFStrTabBytes && ls.offset <= uint64(size) && ls.size <= uint64(size)-ls.offset {
 				buf := make([]byte, ls.size)
 				if err := readFullAt(r, buf, int64(ls.offset)); err == nil {
 					strtab = buf
+					strtabCache[sec.link] = buf
 					strtabValid = true
+				} else {
+					strtabFailed[sec.link] = true
 				}
+			} else {
+				strtabFailed[sec.link] = true
 			}
 		}
 		if !strtabValid {
@@ -87,6 +109,11 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 			limit = maxStructELFSymbolsPerTable
 			partial = true
 			warnings = append(warnings, fmt.Sprintf("ELF 심볼 섹션 '%s'의 심볼 수(%d)가 상한(%d)을 초과해 일부만 비교합니다", sec.name, totalSyms, maxStructELFSymbolsPerTable))
+		}
+		if rem := maxStructELFSymbolsTotal - totalSymbolsEmitted; limit > rem {
+			limit = rem
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("ELF 전체 심볼 상한(%d)을 초과해 섹션 '%s'의 일부 심볼만 비교합니다", maxStructELFSymbolsTotal, sec.name))
 		}
 
 		var rawEnt [24]byte
@@ -150,51 +177,57 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 
 			nodes = append(nodes,
 				StructNode{
-					Path:     symPath + ".Value",
-					Key:      symPath + ".Value",
-					TypeName: "Elf_Addr",
-					Value:    fmt.Sprintf("0x%X", stValue),
-					Offset:   valOff,
-					Length:   valLen,
-					RawHash:  crc32.ChecksumIEEE(entBuf[valOff-int64(eo) : valOff-int64(eo)+valLen]),
+					Path:      symPath + ".Value",
+					Key:       symPath + ".Value",
+					TypeName:  "Elf_Addr",
+					Value:     fmt.Sprintf("0x%X", stValue),
+					Offset:    valOff,
+					Length:    valLen,
+					RawHash:   crc32.ChecksumIEEE(entBuf[valOff-int64(eo) : valOff-int64(eo)+valLen]),
+					RawSHA256: sha256.Sum256(entBuf[valOff-int64(eo) : valOff-int64(eo)+valLen]),
 				},
 				StructNode{
-					Path:     symPath + ".Size",
-					Key:      symPath + ".Size",
-					TypeName: "Elf_Xword",
-					Value:    fmt.Sprintf("%d B (0x%X)", stSize, stSize),
-					Offset:   szOff,
-					Length:   valLen,
-					RawHash:  crc32.ChecksumIEEE(entBuf[szOff-int64(eo) : szOff-int64(eo)+valLen]),
+					Path:      symPath + ".Size",
+					Key:       symPath + ".Size",
+					TypeName:  "Elf_Xword",
+					Value:     fmt.Sprintf("%d B (0x%X)", stSize, stSize),
+					Offset:    szOff,
+					Length:    valLen,
+					RawHash:   crc32.ChecksumIEEE(entBuf[szOff-int64(eo) : szOff-int64(eo)+valLen]),
+					RawSHA256: sha256.Sum256(entBuf[szOff-int64(eo) : szOff-int64(eo)+valLen]),
 				},
 				StructNode{
-					Path:     symPath + ".Info",
-					Key:      symPath + ".Info",
-					TypeName: "uint8",
-					Value:    fmt.Sprintf("Bind:%s Type:%s (0x%02X)", bindStr, typeStr, stInfo),
-					Offset:   infoOff,
-					Length:   1,
-					RawHash:  crc32.ChecksumIEEE(entBuf[infoOff-int64(eo) : infoOff-int64(eo)+1]),
+					Path:      symPath + ".Info",
+					Key:       symPath + ".Info",
+					TypeName:  "uint8",
+					Value:     fmt.Sprintf("Bind:%s Type:%s (0x%02X)", bindStr, typeStr, stInfo),
+					Offset:    infoOff,
+					Length:    1,
+					RawHash:   crc32.ChecksumIEEE(entBuf[infoOff-int64(eo) : infoOff-int64(eo)+1]),
+					RawSHA256: sha256.Sum256(entBuf[infoOff-int64(eo) : infoOff-int64(eo)+1]),
 				},
 				StructNode{
-					Path:     symPath + ".Visibility",
-					Key:      symPath + ".Visibility",
-					TypeName: "uint8",
-					Value:    fmt.Sprintf("%s (0x%02X)", visStr, stOther),
-					Offset:   otherOff,
-					Length:   1,
-					RawHash:  crc32.ChecksumIEEE(entBuf[otherOff-int64(eo) : otherOff-int64(eo)+1]),
+					Path:      symPath + ".Visibility",
+					Key:       symPath + ".Visibility",
+					TypeName:  "uint8",
+					Value:     fmt.Sprintf("%s (0x%02X)", visStr, stOther),
+					Offset:    otherOff,
+					Length:    1,
+					RawHash:   crc32.ChecksumIEEE(entBuf[otherOff-int64(eo) : otherOff-int64(eo)+1]),
+					RawSHA256: sha256.Sum256(entBuf[otherOff-int64(eo) : otherOff-int64(eo)+1]),
 				},
 				StructNode{
-					Path:     symPath + ".Shndx",
-					Key:      symPath + ".Shndx",
-					TypeName: "uint16",
-					Value:    shndxStr,
-					Offset:   shndxOff,
-					Length:   2,
-					RawHash:  crc32.ChecksumIEEE(entBuf[shndxOff-int64(eo) : shndxOff-int64(eo)+2]),
+					Path:      symPath + ".Shndx",
+					Key:       symPath + ".Shndx",
+					TypeName:  "uint16",
+					Value:     shndxStr,
+					Offset:    shndxOff,
+					Length:    2,
+					RawHash:   crc32.ChecksumIEEE(entBuf[shndxOff-int64(eo) : shndxOff-int64(eo)+2]),
+					RawSHA256: sha256.Sum256(entBuf[shndxOff-int64(eo) : shndxOff-int64(eo)+2]),
 				},
 			)
+			totalSymbolsEmitted++
 		}
 		symNamesBySec[sec.index] = resolvedNames
 	}
@@ -203,6 +236,11 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 	for _, sec := range secs {
 		if sec.shType != shtRel && sec.shType != shtRela {
 			continue
+		}
+		if totalRelocsEmitted >= maxStructELFRelocsTotal {
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("ELF 전체 Relocation 상한(%d)에 도달해 섹션 '%s'을 생략했습니다", maxStructELFRelocsTotal, sec.name))
+			break
 		}
 		isRela := sec.shType == shtRela
 		var minEnt uint64
@@ -233,10 +271,13 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 		}
 
 		targetSecName := fmt.Sprintf("section_%d", sec.info)
-		if int(sec.info) < len(secs) {
+		if uint64(sec.info) < uint64(len(secs)) {
 			targetSecName = secs[sec.info].name
 		}
-		linkedSyms := symNamesBySec[int(sec.link)]
+		var linkedSyms []string
+		if uint64(sec.link) < uint64(len(secs)) {
+			linkedSyms = symNamesBySec[int(sec.link)]
+		}
 
 		totalRels := sec.size / sec.entSize
 		limit := totalRels
@@ -244,6 +285,11 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 			limit = maxStructELFRelocsPerTable
 			partial = true
 			warnings = append(warnings, fmt.Sprintf("ELF Relocation 섹션 '%s'의 항목 수(%d)가 상한(%d)을 초과해 일부만 비교합니다", sec.name, totalRels, maxStructELFRelocsPerTable))
+		}
+		if rem := maxStructELFRelocsTotal - totalRelocsEmitted; limit > rem {
+			limit = rem
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("ELF 전체 Relocation 상한(%d)을 초과해 섹션 '%s'의 일부 항목만 비교합니다", maxStructELFRelocsTotal, sec.name))
 		}
 
 		var rawEnt [24]byte
@@ -292,35 +338,39 @@ func extractELFSymbolsAndRelocs(r io.ReaderAt, size int64, is64 bool, bo binary.
 
 			nodes = append(nodes,
 				StructNode{
-					Path:     relPath + ".Offset",
-					Key:      relPath + ".Offset",
-					TypeName: "Elf_Addr",
-					Value:    fmt.Sprintf("0x%X (Target:%s)", rOffset, targetSecName),
-					Offset:   int64(eo),
-					Length:   wordLen,
-					RawHash:  crc32.ChecksumIEEE(entBuf[0:wordLen]),
+					Path:      relPath + ".Offset",
+					Key:       relPath + ".Offset",
+					TypeName:  "Elf_Addr",
+					Value:     fmt.Sprintf("0x%X (Target:%s)", rOffset, targetSecName),
+					Offset:    int64(eo),
+					Length:    wordLen,
+					RawHash:   crc32.ChecksumIEEE(entBuf[0:wordLen]),
+					RawSHA256: sha256.Sum256(entBuf[0:wordLen]),
 				},
 				StructNode{
-					Path:     relPath + ".Info",
-					Key:      relPath + ".Info",
-					TypeName: "Elf_Info",
-					Value:    fmt.Sprintf("Type:%d Sym:%s (idx=%d)", rType, symLabel, rSym),
-					Offset:   int64(eo) + wordLen,
-					Length:   wordLen,
-					RawHash:  crc32.ChecksumIEEE(entBuf[wordLen : wordLen*2]),
+					Path:      relPath + ".Info",
+					Key:       relPath + ".Info",
+					TypeName:  "Elf_Info",
+					Value:     fmt.Sprintf("Type:%d Sym:%s (idx=%d)", rType, symLabel, rSym),
+					Offset:    int64(eo) + wordLen,
+					Length:    wordLen,
+					RawHash:   crc32.ChecksumIEEE(entBuf[wordLen : wordLen*2]),
+					RawSHA256: sha256.Sum256(entBuf[wordLen : wordLen*2]),
 				},
 			)
 			if isRela {
 				nodes = append(nodes, StructNode{
-					Path:     relPath + ".Addend",
-					Key:      relPath + ".Addend",
-					TypeName: "Elf_Sxword",
-					Value:    fmt.Sprintf("%d (0x%X)", rAddend, uint64(rAddend)),
-					Offset:   int64(eo) + wordLen*2,
-					Length:   wordLen,
-					RawHash:  crc32.ChecksumIEEE(entBuf[wordLen*2 : wordLen*3]),
+					Path:      relPath + ".Addend",
+					Key:       relPath + ".Addend",
+					TypeName:  "Elf_Sxword",
+					Value:     fmt.Sprintf("%d (0x%X)", rAddend, uint64(rAddend)),
+					Offset:    int64(eo) + wordLen*2,
+					Length:    wordLen,
+					RawHash:   crc32.ChecksumIEEE(entBuf[wordLen*2 : wordLen*3]),
+					RawSHA256: sha256.Sum256(entBuf[wordLen*2 : wordLen*3]),
 				})
 			}
+			totalRelocsEmitted++
 		}
 	}
 

@@ -5,29 +5,34 @@ import (
 	"image"
 	"strings"
 
+	"gioui.org/io/event"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
+	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"gioui.org/widget"
 
+	"hex_editor_agy/internal/buffer"
 	"hex_editor_agy/internal/checksum"
 )
-
-const maxChecksumModalRows = 256
 
 // ChecksumModalState manages the interactive Checksum Inspection & Repair modal.
 // Auto-apply is strictly OFF by default; users explicitly select items and review
 // offset + old->new previews before applying a single atomic Undo transaction.
 type ChecksumModalState struct {
 	Visible        bool
+	targetCanvas   *HexCanvas
+	targetBuf      *buffer.BinaryBuffer
+	targetRev      uint64
 	Report         checksum.Report
 	Selected       []bool
 	AppliedPaths   map[string]bool
+	appliedByBuf   map[*buffer.BinaryBuffer]map[string]bool
 	StatusMsg      string
 	list           widget.List
-	backdropClk    widget.Clickable
-	rowToggleBtns  [maxChecksumModalRows]widget.Clickable
-	rowJumpBtns    [maxChecksumModalRows]widget.Clickable
+	backdropTag    int
+	rowToggleBtns  []widget.Clickable
+	rowJumpBtns    []widget.Clickable
 	btnRescan      widget.Clickable
 	btnSelectBad   widget.Clickable
 	btnClearSel    widget.Clickable
@@ -35,14 +40,48 @@ type ChecksumModalState struct {
 	btnClose       widget.Clickable
 }
 
+// IsPathApplied reports whether path was repaired via the checksum modal for buf.
+func (cm *ChecksumModalState) IsPathApplied(buf *buffer.BinaryBuffer, path string) bool {
+	if buf == nil || cm.appliedByBuf == nil {
+		return false
+	}
+	return cm.appliedByBuf[buf][path]
+}
+
+// ClearAppliedForBuf clears recorded applied checksum paths for buf (e.g. on Undo/Redo or tab close).
+func (cm *ChecksumModalState) ClearAppliedForBuf(buf *buffer.BinaryBuffer) {
+	if buf == nil {
+		return
+	}
+	if cm.appliedByBuf != nil {
+		delete(cm.appliedByBuf, buf)
+	}
+	if cm.targetBuf == buf {
+		cm.AppliedPaths = nil
+	}
+}
+
+func (cm *ChecksumModalState) ensureRowClickables(n int) {
+	if len(cm.rowToggleBtns) < n {
+		cm.rowToggleBtns = append(cm.rowToggleBtns, make([]widget.Clickable, n-len(cm.rowToggleBtns))...)
+	}
+	if len(cm.rowJumpBtns) < n {
+		cm.rowJumpBtns = append(cm.rowJumpBtns, make([]widget.Clickable, n-len(cm.rowJumpBtns))...)
+	}
+}
+
 func (ws *WorkstationApp) openChecksumModal() {
-	hc := ws.ActiveCanvas()
+	ws.openChecksumModalFor(ws.ActiveCanvas())
+}
+
+func (ws *WorkstationApp) openChecksumModalFor(hc *HexCanvas) {
 	if hc == nil || hc.Buf == nil {
 		ws.StatusBanner = "체크섬을 검사할 열린 파일이 없습니다."
 		return
 	}
 	ws.ChecksumModal.list.Axis = layout.Vertical
 	ws.ChecksumModal.Visible = true
+	ws.ChecksumModal.targetCanvas = hc
 	ws.rescanChecksumModal(hc)
 }
 
@@ -68,8 +107,16 @@ func (ws *WorkstationApp) rescanChecksumModal(hc *HexCanvas) {
 		}
 	}
 
+	ws.ChecksumModal.targetBuf = hc.Buf
+	ws.ChecksumModal.targetRev = hc.Buf.GetRevision()
 	ws.ChecksumModal.Report = rep
 	ws.ChecksumModal.Selected = make([]bool, len(rep.Entries)) // All unchecked by default (no auto-apply)
+	ws.ChecksumModal.ensureRowClickables(len(rep.Entries))
+	if ws.ChecksumModal.appliedByBuf != nil {
+		ws.ChecksumModal.AppliedPaths = ws.ChecksumModal.appliedByBuf[hc.Buf]
+	} else {
+		ws.ChecksumModal.AppliedPaths = nil
+	}
 
 	okCnt, badCnt, errCnt := 0, 0, 0
 	for _, e := range rep.Entries {
@@ -86,7 +133,7 @@ func (ws *WorkstationApp) rescanChecksumModal(hc *HexCanvas) {
 		ws.ChecksumModal.StatusMsg = rep.Warnings[0]
 	} else {
 		limitInfo := ""
-		if rep.Format == "ZIP" || rep.Format == "ZIP64" {
+		if strings.HasPrefix(rep.Format, "ZIP") {
 			limitInfo = fmt.Sprintf("  |  ZIP 한도: %d MiB / %d:1", rep.AppliedOptions.ZIPMaxDecompBytes/(1024*1024), rep.AppliedOptions.ZIPMaxCompRatio)
 		}
 		ws.ChecksumModal.StatusMsg = fmt.Sprintf(
@@ -100,9 +147,13 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 	p := InstrumentColors
 	th := ws.Theme
 	cm := &ws.ChecksumModal
+	if cm.targetCanvas != nil && cm.targetCanvas.Buf == cm.targetBuf {
+		hc = cm.targetCanvas
+	}
 
 	if cm.btnClose.Clicked(gtx) {
 		cm.Visible = false
+		ws.focusCanvas(gtx, hc)
 		return D{Size: gtx.Constraints.Max}
 	}
 	if cm.btnRescan.Clicked(gtx) && hc != nil {
@@ -123,9 +174,7 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 
 	// Handle per-row selection toggle and offset jump
 	rowCount := len(cm.Report.Entries)
-	if rowCount > maxChecksumModalRows {
-		rowCount = maxChecksumModalRows
-	}
+	cm.ensureRowClickables(rowCount)
 	for i := 0; i < rowCount; i++ {
 		if cm.rowToggleBtns[i].Clicked(gtx) {
 			e := cm.Report.Entries[i]
@@ -133,18 +182,19 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 				cm.Selected[i] = !cm.Selected[i]
 			}
 		}
-		if cm.rowJumpBtns[i].Clicked(gtx) && hc != nil {
+		if cm.rowJumpBtns[i].Clicked(gtx) && hc != nil && hc.Buf == cm.targetBuf {
 			e := cm.Report.Entries[i]
 			// Highlight calculation target range in LogicBlue and select checksum field in SignalAmber
 			if e.RangeLength > 0 && e.RangeOffset >= 0 {
-				hc.SetHighlight(int(e.RangeOffset), int(e.RangeLength), 0xFF4A90E2, 18)
+				hc.SetHighlight(int(e.RangeOffset), int(e.RangeLength), 0xFF4A90E2, hc.VisRows())
 			}
 			l := e.FieldLength
 			if l <= 0 {
 				l = 4
 			}
 			if e.FieldOffset >= 0 {
-				hc.SelectRange(int(e.FieldOffset), l, 18)
+				hc.SelectRange(int(e.FieldOffset), l, hc.VisRows())
+				cm.StatusMsg = fmt.Sprintf("오프셋 0x%X (%s)로 이동했습니다 — 닫기(Esc) 후 캔버스에서 확인하세요.", e.FieldOffset, e.Path)
 			}
 		}
 	}
@@ -172,41 +222,74 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 		previewParts = append(previewParts, fmt.Sprintf("외 %d건", selectedCount-3))
 	}
 
-	if cm.btnApplyRepair.Clicked(gtx) && hc != nil && hc.Buf != nil && selectedCount > 0 {
-		applied, err := checksum.ApplyRepairs(hc.Buf, cm.Report.Entries, cm.Selected)
-		if err != nil {
-			cm.StatusMsg = "체크섬 복구 실패: " + err.Error()
+	if cm.btnApplyRepair.Clicked(gtx) {
+		if selectedCount == 0 {
+			cm.StatusMsg = "먼저 복구할 항목을 선택하세요 ([수정 필요 항목 선택] 또는 행의 [ ] 버튼 클릭)."
+		} else if hc == nil || hc.Buf == nil {
+			cm.StatusMsg = "차단: 대상 버퍼가 닫혔습니다."
+		} else if cm.targetBuf != hc.Buf || cm.targetRev != hc.Buf.GetRevision() {
+			cm.StatusMsg = "차단: 검사 이후 활성 탭 또는 버퍼가 변경되었습니다. [다시 검사]를 먼저 실행하세요."
+		} else if hc.Buf.ReadOnly {
+			cm.StatusMsg = "차단: 읽기 전용 버퍼에는 체크섬 복구를 적용할 수 없습니다."
 		} else {
-			if cm.AppliedPaths == nil {
-				cm.AppliedPaths = make(map[string]bool)
-			}
-			for i, e := range cm.Report.Entries {
-				if i < len(cm.Selected) && cm.Selected[i] && e.CanRepair && e.Status == checksum.StatusMismatch {
-					cm.AppliedPaths[e.Path] = true
+			applied, err := checksum.ApplyRepairs(hc.Buf, cm.Report.Entries, cm.Selected)
+			if err != nil {
+				cm.StatusMsg = "체크섬 복구 실패: " + err.Error()
+			} else {
+				if cm.appliedByBuf == nil {
+					cm.appliedByBuf = make(map[*buffer.BinaryBuffer]map[string]bool)
 				}
+				if cm.appliedByBuf[hc.Buf] == nil {
+					cm.appliedByBuf[hc.Buf] = make(map[string]bool)
+				}
+				for i, e := range cm.Report.Entries {
+					if i < len(cm.Selected) && cm.Selected[i] && e.CanRepair && e.Status == checksum.StatusMismatch {
+						cm.appliedByBuf[hc.Buf][e.Path] = true
+					}
+				}
+				cm.AppliedPaths = cm.appliedByBuf[hc.Buf]
+				ws.Panels.Sync(hc)
+				ws.rescanChecksumModal(hc)
+				ws.StatusBanner = fmt.Sprintf("체크섬 %d건 복구 완료 (단일 Undo 묶음 — Ctrl+Z로 되돌리기 가능, 자동 저장 안 함)", applied)
+				cm.StatusMsg = ws.StatusBanner
 			}
-			ws.Panels.Sync(hc)
-			ws.rescanChecksumModal(hc)
-			ws.StatusBanner = fmt.Sprintf("체크섬 %d건 복구 완료 (단일 Undo 묶음 — Ctrl+Z로 되돌리기 가능, 자동 저장 안 함)", applied)
-			cm.StatusMsg = ws.StatusBanner
 		}
 	}
 
-	// Drain backdrop clicks
-	_ = cm.backdropClk.Clicked(gtx)
-	cm.backdropClk.Layout(gtx, func(gtx C) D {
-		FillRect(gtx, gtx.Constraints.Max, ARGB(0xC20A0C10))
-		return D{Size: gtx.Constraints.Max}
-	})
+	// Absorb all pointer events (clicks, right-clicks, scroll) so nothing passes through to background.
+	backdropSz := gtx.Constraints.Max
+	if backdropSz.X > 0 && backdropSz.Y > 0 {
+		bStack := clip.Rect{Max: backdropSz}.Push(gtx.Ops)
+		event.Op(gtx.Ops, &cm.backdropTag)
+		for {
+			_, ok := gtx.Event(pointer.Filter{
+				Target:  &cm.backdropTag,
+				Kinds:   pointer.Press | pointer.Release | pointer.Drag | pointer.Scroll | pointer.Move,
+				ScrollY: pointer.ScrollRange{Min: -1000, Max: 1000},
+				ScrollX: pointer.ScrollRange{Min: -1000, Max: 1000},
+			})
+			if !ok {
+				break
+			}
+		}
+		FillRect(gtx, backdropSz, ARGB(0xC20A0C10))
+		bStack.Pop()
+	}
 
 	return layout.Center.Layout(gtx, func(gtx C) D {
 		cardW := gtx.Dp(unit.Dp(860))
-		if cardW > gtx.Constraints.Max.X-40 {
-			cardW = gtx.Constraints.Max.X - 40
+		if maxW := gtx.Constraints.Max.X - 40; cardW > maxW {
+			cardW = maxW
+		}
+		if cardW < 0 {
+			cardW = 0
 		}
 		cardH := gtx.Dp(unit.Dp(520))
-		if cardH > gtx.Constraints.Max.Y-40 {
-			cardH = gtx.Constraints.Max.Y - 40
+		if maxH := gtx.Constraints.Max.Y - 40; cardH > maxH {
+			cardH = maxH
+		}
+		if cardH < 0 {
+			cardH = 0
 		}
 		gtx.Constraints.Min = image.Pt(cardW, cardH)
 		gtx.Constraints.Max = image.Pt(cardW, cardH)
@@ -264,7 +347,7 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 						layout.Flexed(1, func(gtx C) D {
 							if rowCount == 0 {
 								return layout.Center.Layout(gtx, func(gtx C) D {
-									return DrawLabel(gtx, th, "표시할 체크섬 필드가 없습니다 (지원 포맷: PNG, PE/MZ, ZIP).", unit.Sp(11.5), p.TextMuted, false)
+									return DrawLabel(gtx, th, "표시할 체크섬 필드가 없습니다 (지원 포맷: PNG, PE/MZ, ZIP/ZIP64 및 커스텀 템플릿).", unit.Sp(11.5), p.TextMuted, false)
 								})
 							}
 							return cm.list.Layout(gtx, rowCount, func(gtx C, i int) D {
@@ -297,15 +380,29 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 
 								layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-										// Checkbox / Select button
+										// Checkbox / Select button (only repairable mismatches are interactive)
 										layout.Rigid(func(gtx C) D {
-											lbl := "[ ]"
-											if isSel {
-												lbl = "[v]"
-											} else if !e.CanRepair {
-												lbl = " - "
+											canToggle := e.CanRepair && e.Status == checksum.StatusMismatch
+											if canToggle {
+												lbl := "[ ]"
+												if isSel {
+													lbl = "[v]"
+												}
+												return DrawInstrumentButton(gtx, th, &cm.rowToggleBtns[i], lbl, false, isSel)
 											}
-											return DrawInstrumentButton(gtx, th, &cm.rowToggleBtns[i], lbl, false, isSel)
+											badgeW := gtx.Dp(unit.Dp(34))
+											badgeH := gtx.Dp(unit.Dp(24))
+											gtx.Constraints.Min = image.Pt(badgeW, badgeH)
+											gtx.Constraints.Max = image.Pt(badgeW, badgeH)
+											badgeTxt := " - "
+											badgeCol := p.TextMuted
+											if e.Status == checksum.StatusOK {
+												badgeTxt = "OK"
+												badgeCol = p.StatusOK
+											}
+											return layout.Center.Layout(gtx, func(gtx C) D {
+												return DrawMonoLabel(gtx, th, badgeTxt, unit.Sp(10.5), badgeCol, e.Status == checksum.StatusOK)
+											})
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 										// Path + Range + Reason
@@ -346,6 +443,9 @@ func (ws *WorkstationApp) layoutChecksumModal(gtx C, hc *HexCanvas) D {
 										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 										// Jump button
 										layout.Rigid(func(gtx C) D {
+											if e.FieldOffset < 0 {
+												return DrawMonoLabel(gtx, th, "-", unit.Sp(10.5), p.TextMuted, false)
+											}
 											return cm.rowJumpBtns[i].Layout(gtx, func(gtx C) D {
 												pointer.CursorPointer.Add(gtx.Ops)
 												return DrawMonoLabel(gtx, th, fmt.Sprintf("0x%X", e.FieldOffset), unit.Sp(10.5), p.DiagTeal, false)

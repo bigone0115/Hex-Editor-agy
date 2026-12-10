@@ -13,7 +13,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"hex_editor_agy/internal/analyzer"
@@ -30,13 +29,15 @@ const (
 	DefaultEntropyMinSpan    = 4096
 	DefaultEntropyWindowSize = 1024
 
-	streamChunkSize  = 256 * 1024
-	streamOverlap    = 32
-	maxCandidates    = 2048
-	maxPNGChunks     = 65536
-	maxJPEGMarkers   = 65536
-	maxZIPEntries    = 256
-	maxZIPScanWindow = 64 * 1024 * 1024
+	streamChunkSize       = 256 * 1024
+	streamOverlap         = 32
+	maxCandidates         = 2048
+	maxCandidateEvals     = 32768
+	maxFailedDecompProbes = 1024
+	maxPNGChunks          = 65536
+	maxJPEGMarkers        = 65536
+	maxZIPEntries         = 256
+	maxZIPScanWindow      = 64 * 1024 * 1024
 )
 
 // Options configures streaming carving, recursive extraction limits, and high-entropy detection.
@@ -88,7 +89,7 @@ func SanitizeOptions(opts Options) Options {
 	})
 	opts.MaxDecompBytes = csSan.ZIPMaxDecompBytes
 	opts.MaxCompRatio = csSan.ZIPMaxCompRatio
-	if opts.EntropyThreshold <= 0 || opts.EntropyThreshold > 8.0 {
+	if math.IsNaN(opts.EntropyThreshold) || math.IsInf(opts.EntropyThreshold, 0) || opts.EntropyThreshold <= 0 || opts.EntropyThreshold > 8.0 {
 		opts.EntropyThreshold = def.EntropyThreshold
 	}
 	if opts.EntropyMinSpan < 512 {
@@ -102,10 +103,11 @@ func SanitizeOptions(opts Options) Options {
 
 // extractStep records one hop from root binary to a carved item so payloads can be re-extracted on demand.
 type extractStep struct {
-	Kind      string // "SLICE", "GZIP", "ZLIB", "ZIP_ENTRY"
-	Offset    int64
-	Length    int64
-	EntryName string
+	Kind       string // "SLICE", "GZIP", "ZLIB", "ZIP_ENTRY"
+	Offset     int64
+	Length     int64
+	EntryName  string
+	EntryIndex int
 }
 
 // Result represents a single carved embedded file or container (optionally with recursive children).
@@ -125,7 +127,8 @@ type Result struct {
 	RootLength      int64 // Top-level length in the root buffer
 	Children        []Result
 
-	steps []extractStep
+	steps       []extractStep
+	skipRecurse bool
 }
 
 // HighEntropySpan marks a contiguous region suspected to be compressed or encrypted.
@@ -254,21 +257,19 @@ func DetectHighEntropySpans(r io.ReaderAt, size int64, opts Options) []HighEntro
 	var spans []HighEntropySpan
 	var curStart int64 = -1
 	var curLen int64
-	var entSum float64
-	var winCount int
+	var entWeightedSum float64
 
 	flush := func() {
-		if curStart >= 0 && curLen >= opts.EntropyMinSpan && winCount > 0 {
+		if curStart >= 0 && curLen >= opts.EntropyMinSpan {
 			spans = append(spans, HighEntropySpan{
 				Offset:  curStart,
 				Length:  curLen,
-				Entropy: entSum / float64(winCount),
+				Entropy: entWeightedSum / float64(curLen),
 			})
 		}
 		curStart = -1
 		curLen = 0
-		entSum = 0
-		winCount = 0
+		entWeightedSum = 0
 	}
 
 	for base := int64(0); base < size; {
@@ -301,8 +302,7 @@ func DetectHighEntropySpans(r io.ReaderAt, size int64, opts Options) []HighEntro
 					curStart = base + off
 				}
 				curLen += wLen
-				entSum += ent
-				winCount++
+				entWeightedSum += ent * float64(wLen)
 			} else {
 				flush()
 			}
@@ -332,61 +332,128 @@ func (s *scanState) scanStream(
 	rootOff int64,
 	rootLen int64,
 ) []Result {
-	cands := findCandidatesStreaming(r, size)
-	if len(cands) == 0 {
+	if r == nil || size < 2 {
 		return nil
 	}
 
+	buf := make([]byte, streamChunkSize+streamOverlap)
 	var results []Result
 	var skipUntil int64
+	evalCount := 0
+	failedDecompProbes := 0
+	decompCapWarned := false
+	stopped := false
 
-	for _, c := range cands {
-		if c.offset < skipUntil {
-			continue
+	for base := int64(0); base < size && !stopped; {
+		if base < skipUntil {
+			base = skipUntil
 		}
-		if len(results) >= maxCandidates {
-			s.addWarning(fmt.Sprintf("카빙 후보 수 상한(%d건)에 도달해 탐색을 중단했습니다", maxCandidates))
+		if base >= size {
 			break
 		}
-
-		res, ok := s.evaluateCandidate(r, size, c, depth)
-		if !ok {
-			continue
+		toRead := int64(streamChunkSize + streamOverlap)
+		if toRead > size-base {
+			toRead = size - base
+		}
+		n, err := r.ReadAt(buf[:toRead], base)
+		if n < 2 {
+			break
+		}
+		limit := n
+		if limit > streamChunkSize {
+			limit = streamChunkSize
 		}
 
-		res.ID = s.allocID()
-		res.ParentID = parentID
-		res.Depth = depth
-		label := fmt.Sprintf("%s@0x%X", res.Format, res.Offset)
-		if parentPath != "" {
-			res.SourcePath = parentPath + " -> " + label
-		} else {
-			res.SourcePath = label
-		}
+		for i := 0; i < limit; i++ {
+			off := base + int64(i)
+			if off < skipUntil {
+				nextI := skipUntil - base
+				if nextI >= int64(limit) {
+					break
+				}
+				i = int(nextI) - 1
+				continue
+			}
 
-		step := extractStep{Kind: "SLICE", Offset: res.Offset, Length: res.Length}
-		steps := make([]extractStep, len(parentSteps)+1)
-		copy(steps, parentSteps)
-		steps[len(parentSteps)] = step
-		res.steps = steps
+			c, found := detectCandidateAt(buf[i:n], off, size)
+			if !found {
+				continue
+			}
 
-		if depth == 0 {
-			res.RootOffset = res.Offset
-			res.RootLength = res.Length
-		} else {
-			res.RootOffset = rootOff
-			res.RootLength = rootLen
-		}
+			if len(results) >= maxCandidates {
+				s.addWarning(fmt.Sprintf("카빙 후보 수 상한(%d건)에 도달해 오프셋 0x%X 이후 탐색을 중단했습니다", maxCandidates, off))
+				stopped = true
+				break
+			}
+			if evalCount >= maxCandidateEvals {
+				s.addWarning(fmt.Sprintf("카빙 시그니처 검사 상한(%d건)에 도달해 오프셋 0x%X 이후 탐색을 중단했습니다", maxCandidateEvals, off))
+				stopped = true
+				break
+			}
+			if (c.format == "GZIP" || c.format == "ZLIB") && failedDecompProbes >= maxFailedDecompProbes {
+				if !decompCapWarned {
+					s.addWarning(fmt.Sprintf("압축 스트림 실패 검사 상한(%d건) 도달로 오프셋 0x%X 이후 GZIP/ZLIB 추가 탐지를 생략합니다", maxFailedDecompProbes, off))
+					decompCapWarned = true
+				}
+				continue
+			}
+			evalCount++
 
-		results = append(results, res)
+			res, ok := s.evaluateCandidate(r, size, c, depth)
+			if !ok {
+				if c.format == "GZIP" || c.format == "ZLIB" {
+					failedDecompProbes++
+				}
+				continue
+			}
 
-		// Advance past confirmed solid binary containers to avoid noisy internal false positives
-		// (e.g., zlib streams inside PNG IDAT chunks). Recursive formats are unpacked explicitly below.
-		if res.LengthConfirmed && res.Length > 0 && (res.Format == "PNG" || res.Format == "JPEG" || res.Format == "GIF" || res.Format == "PDF" || res.Format == "SQLITE3" || res.Format == "EVTX" || res.Format == "ZIP" || res.Format == "GZIP" || res.Format == "ZLIB" || res.Format == "BMP" || res.Format == "SQUASHFS") {
-			if res.Offset <= size-res.Length {
-				skipUntil = res.Offset + res.Length
+			res.ID = s.allocID()
+			res.ParentID = parentID
+			res.Depth = depth
+			label := fmt.Sprintf("%s@0x%X", res.Format, res.Offset)
+			if parentPath != "" {
+				res.SourcePath = parentPath + " -> " + label
+			} else {
+				res.SourcePath = label
+			}
+
+			step := extractStep{Kind: "SLICE", Offset: res.Offset, Length: res.Length}
+			steps := make([]extractStep, len(parentSteps)+1)
+			copy(steps, parentSteps)
+			steps[len(parentSteps)] = step
+			res.steps = steps
+
+			if depth == 0 {
+				res.RootOffset = res.Offset
+				res.RootLength = res.Length
+			} else {
+				res.RootOffset = rootOff
+				res.RootLength = rootLen
+			}
+
+			results = append(results, res)
+
+			// Advance past confirmed solid binary containers to avoid noisy internal false positives
+			// (e.g., zlib streams inside PNG IDAT chunks). Recursive formats are unpacked explicitly below.
+			if res.LengthConfirmed && res.Length > 0 && (res.Format == "PNG" || res.Format == "JPEG" || res.Format == "GIF" || res.Format == "PDF" || res.Format == "SQLITE3" || res.Format == "EVTX" || res.Format == "ZIP" || res.Format == "GZIP" || res.Format == "ZLIB" || res.Format == "BMP" || res.Format == "SQUASHFS") {
+				if res.Offset <= size-res.Length {
+					skipUntil = res.Offset + res.Length
+				}
 			}
 		}
+
+		if err != nil && !errors.Is(err, io.EOF) {
+			break
+		}
+		nextBase := base + int64(limit)
+		if skipUntil > nextBase {
+			nextBase = skipUntil
+		}
+		base = nextBase
+	}
+
+	if len(results) == 0 {
+		return nil
 	}
 
 	// Post-pass: bound any unconfirmed lengths to the next candidate's offset (or EOF).
@@ -413,7 +480,7 @@ func (s *scanState) scanStream(
 	if depth < s.opts.MaxDepth {
 		for i := range results {
 			it := &results[i]
-			if !it.LengthConfirmed || it.Length <= 0 {
+			if !it.LengthConfirmed || it.Length <= 0 || it.skipRecurse {
 				continue
 			}
 			switch it.Format {
@@ -428,119 +495,91 @@ func (s *scanState) scanStream(
 	return results
 }
 
-func findCandidatesStreaming(r io.ReaderAt, size int64) []rawCandidate {
-	if r == nil || size < 2 {
-		return nil
+func detectCandidateAt(win []byte, off, size int64) (rawCandidate, bool) {
+	rem := len(win)
+	if rem < 2 {
+		return rawCandidate{}, false
 	}
-	buf := make([]byte, streamChunkSize+streamOverlap)
-	var cands []rawCandidate
-
-	for base := int64(0); base < size && len(cands) < maxCandidates*2; base += streamChunkSize {
-		toRead := int64(streamChunkSize + streamOverlap)
-		if toRead > size-base {
-			toRead = size - base
+	b0 := win[0]
+	switch b0 {
+	case 'P': // ZIP: PK\x03\x04
+		if rem >= 4 && win[1] == 'K' && win[2] == 0x03 && win[3] == 0x04 {
+			return rawCandidate{off, "ZIP", ".zip"}, true
 		}
-		n, err := r.ReadAt(buf[:toRead], base)
-		if n < 2 {
-			break
+	case 0x1F: // GZIP: 1F 8B 08
+		if rem >= 3 && win[1] == 0x8B && win[2] == 0x08 {
+			return rawCandidate{off, "GZIP", ".gz"}, true
 		}
-		limit := n
-		if limit > streamChunkSize {
-			limit = streamChunkSize
-		}
-		for i := 0; i < limit && len(cands) < maxCandidates*2; i++ {
-			b0 := buf[i]
-			off := base + int64(i)
-			rem := n - i
-
-			switch b0 {
-			case 'P': // ZIP: PK\x03\x04
-				if rem >= 4 && buf[i+1] == 'K' && buf[i+2] == 0x03 && buf[i+3] == 0x04 {
-					cands = append(cands, rawCandidate{off, "ZIP", ".zip"})
-				}
-			case 0x1F: // GZIP: 1F 8B 08
-				if rem >= 3 && buf[i+1] == 0x8B && buf[i+2] == 0x08 {
-					cands = append(cands, rawCandidate{off, "GZIP", ".gz"})
-				}
-			case 0x78: // ZLIB common CMF=0x78
-				if rem >= 2 {
-					b1 := buf[i+1]
-					if (b1 == 0x01 || b1 == 0x5E || b1 == 0x9C || b1 == 0xDA) && (int(b0)*256+int(b1))%31 == 0 {
-						cands = append(cands, rawCandidate{off, "ZLIB", ".zlib"})
-					}
-				}
-			case 0x89: // PNG
-				if rem >= 8 && bytes.Equal(buf[i:i+8], []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}) {
-					cands = append(cands, rawCandidate{off, "PNG", ".png"})
-				}
-			case 0xFF: // JPEG
-				if rem >= 4 && buf[i+1] == 0xD8 && buf[i+2] == 0xFF && isValidJPEGSecondMarker(buf[i+3]) {
-					cands = append(cands, rawCandidate{off, "JPEG", ".jpg"})
-				}
-			case 0x7F: // ELF
-				if rem >= 6 && buf[i+1] == 'E' && buf[i+2] == 'L' && buf[i+3] == 'F' &&
-					(buf[i+4] == 1 || buf[i+4] == 2) && (buf[i+5] == 1 || buf[i+5] == 2) {
-					cands = append(cands, rawCandidate{off, "ELF", ".elf"})
-				}
-			case 'M': // PE (MZ)
-				if rem >= 2 && buf[i+1] == 'Z' && size-off >= 64 {
-					cands = append(cands, rawCandidate{off, "PE", ".exe"})
-				}
-			case 'B': // BMP
-				if rem >= 14 && buf[i+1] == 'M' && buf[i+6] == 0 && buf[i+7] == 0 && buf[i+8] == 0 && buf[i+9] == 0 {
-					cands = append(cands, rawCandidate{off, "BMP", ".bmp"})
-				}
-			case 'h': // SquashFS LE: "hsqs"
-				if rem >= 4 && buf[i+1] == 's' && buf[i+2] == 'q' && buf[i+3] == 's' {
-					cands = append(cands, rawCandidate{off, "SQUASHFS", ".sqfs"})
-				}
-			case 's': // SquashFS BE: "sqsh"
-				if rem >= 4 && buf[i+1] == 'q' && buf[i+2] == 's' && buf[i+3] == 'h' {
-					cands = append(cands, rawCandidate{off, "SQUASHFS", ".sqfs"})
-				}
-			case '7': // 7-Zip: 37 7A BC AF 27 1C
-				if rem >= 6 && bytes.Equal(buf[i:i+6], []byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}) {
-					cands = append(cands, rawCandidate{off, "7Z", ".7z"})
-				}
-			case 'R': // RAR4 / RAR5
-				if rem >= 7 && bytes.Equal(buf[i:i+6], []byte{'R', 'a', 'r', '!', 0x1A, 0x07}) && (buf[i+6] == 0x00 || buf[i+6] == 0x01) {
-					cands = append(cands, rawCandidate{off, "RAR", ".rar"})
-				}
-			case 0xFD: // XZ: FD 37 7A 58 5A 00
-				if rem >= 6 && bytes.Equal(buf[i:i+6], []byte{0xFD, '7', 'z', 'X', 'Z', 0x00}) {
-					cands = append(cands, rawCandidate{off, "XZ", ".xz"})
-				}
-			case 0x5D: // LZMA-alone header (props=0x5D, dictSize power-of-2-like, 8-byte uncomp size)
-				if rem >= 13 && buf[i+1] == 0x00 && buf[i+2] == 0x00 && isPlausibleLZMAHeader(buf[i:i+13]) {
-					cands = append(cands, rawCandidate{off, "LZMA", ".lzma"})
-				}
-			case '%': // PDF: %PDF-1.x / %PDF-2.x
-				if rem >= 7 && bytes.Equal(buf[i:i+5], []byte("%PDF-")) && (buf[i+5] == '1' || buf[i+5] == '2') && buf[i+6] == '.' {
-					cands = append(cands, rawCandidate{off, "PDF", ".pdf"})
-				}
-			case 'S': // SQLite 3: "SQLite format 3\x00"
-				if rem >= 16 && bytes.Equal(buf[i:i+16], []byte("SQLite format 3\x00")) {
-					cands = append(cands, rawCandidate{off, "SQLITE3", ".sqlite"})
-				}
-			case 'G': // GIF87a / GIF89a
-				if rem >= 6 && (bytes.Equal(buf[i:i+6], []byte("GIF87a")) || bytes.Equal(buf[i:i+6], []byte("GIF89a"))) {
-					cands = append(cands, rawCandidate{off, "GIF", ".gif"})
-				}
-			case 'E': // Windows Event Log: "ElfFile\x00"
-				if rem >= 8 && bytes.Equal(buf[i:i+8], []byte("ElfFile\x00")) {
-					cands = append(cands, rawCandidate{off, "EVTX", ".evtx"})
-				}
+	case 0x78: // ZLIB common CMF=0x78
+		if rem >= 2 {
+			b1 := win[1]
+			if (b1 == 0x01 || b1 == 0x5E || b1 == 0x9C || b1 == 0xDA) && (int(b0)*256+int(b1))%31 == 0 {
+				return rawCandidate{off, "ZLIB", ".zlib"}, true
 			}
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			break
+	case 0x89: // PNG
+		if rem >= 8 && bytes.Equal(win[:8], []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}) {
+			return rawCandidate{off, "PNG", ".png"}, true
+		}
+	case 0xFF: // JPEG
+		if rem >= 4 && win[1] == 0xD8 && win[2] == 0xFF && isValidJPEGSecondMarker(win[3]) {
+			return rawCandidate{off, "JPEG", ".jpg"}, true
+		}
+	case 0x7F: // ELF
+		if rem >= 6 && win[1] == 'E' && win[2] == 'L' && win[3] == 'F' &&
+			(win[4] == 1 || win[4] == 2) && (win[5] == 1 || win[5] == 2) {
+			return rawCandidate{off, "ELF", ".elf"}, true
+		}
+	case 'M': // PE (MZ)
+		if rem >= 2 && win[1] == 'Z' && size-off >= 64 {
+			return rawCandidate{off, "PE", ".exe"}, true
+		}
+	case 'B': // BMP
+		if rem >= 14 && win[1] == 'M' && win[6] == 0 && win[7] == 0 && win[8] == 0 && win[9] == 0 {
+			return rawCandidate{off, "BMP", ".bmp"}, true
+		}
+	case 'h': // SquashFS LE: "hsqs"
+		if rem >= 4 && win[1] == 's' && win[2] == 'q' && win[3] == 's' {
+			return rawCandidate{off, "SQUASHFS", ".sqfs"}, true
+		}
+	case 's': // SquashFS BE: "sqsh"
+		if rem >= 4 && win[1] == 'q' && win[2] == 's' && win[3] == 'h' {
+			return rawCandidate{off, "SQUASHFS", ".sqfs"}, true
+		}
+	case '7': // 7-Zip: 37 7A BC AF 27 1C
+		if rem >= 6 && bytes.Equal(win[:6], []byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}) {
+			return rawCandidate{off, "7Z", ".7z"}, true
+		}
+	case 'R': // RAR4 / RAR5
+		if rem >= 7 && bytes.Equal(win[:6], []byte{'R', 'a', 'r', '!', 0x1A, 0x07}) && (win[6] == 0x00 || win[6] == 0x01) {
+			return rawCandidate{off, "RAR", ".rar"}, true
+		}
+	case 0xFD: // XZ: FD 37 7A 58 5A 00
+		if rem >= 6 && bytes.Equal(win[:6], []byte{0xFD, '7', 'z', 'X', 'Z', 0x00}) {
+			return rawCandidate{off, "XZ", ".xz"}, true
+		}
+	case 0x5D: // LZMA-alone header (props=0x5D, dictSize power-of-2 4KiB..256MiB, 8-byte uncomp size)
+		if rem >= 13 && win[1] == 0x00 && isPlausibleLZMAHeader(win[:13]) {
+			return rawCandidate{off, "LZMA", ".lzma"}, true
+		}
+	case '%': // PDF: %PDF-1.x / %PDF-2.x
+		if rem >= 7 && bytes.Equal(win[:5], []byte("%PDF-")) && (win[5] == '1' || win[5] == '2') && win[6] == '.' {
+			return rawCandidate{off, "PDF", ".pdf"}, true
+		}
+	case 'S': // SQLite 3: "SQLite format 3\x00"
+		if rem >= 16 && bytes.Equal(win[:16], []byte("SQLite format 3\x00")) {
+			return rawCandidate{off, "SQLITE3", ".sqlite"}, true
+		}
+	case 'G': // GIF87a / GIF89a
+		if rem >= 6 && (bytes.Equal(win[:6], []byte("GIF87a")) || bytes.Equal(win[:6], []byte("GIF89a"))) {
+			return rawCandidate{off, "GIF", ".gif"}, true
+		}
+	case 'E': // Windows Event Log: "ElfFile\x00"
+		if rem >= 8 && bytes.Equal(win[:8], []byte("ElfFile\x00")) {
+			return rawCandidate{off, "EVTX", ".evtx"}, true
 		}
 	}
-
-	sort.Slice(cands, func(i, j int) bool {
-		return cands[i].offset < cands[j].offset
-	})
-	return cands
+	return rawCandidate{}, false
 }
 
 func isValidJPEGSecondMarker(m byte) bool {
@@ -610,24 +649,30 @@ func (s *scanState) evaluateCandidate(r io.ReaderAt, size int64, c rawCandidate,
 		return base, true
 
 	case "PE":
-		l, ok, reason := determinePELength(r, size, c.offset)
+		l, conf, ok, reason := determinePELength(r, size, c.offset)
 		if !ok {
 			return Result{}, false
 		}
 		base.Length = l
-		base.LengthConfirmed = l > 0 && l <= size-c.offset
+		base.LengthConfirmed = conf && l > 0 && l <= size-c.offset
 		base.Confidence = 95
+		if !base.LengthConfirmed {
+			base.Confidence = 55
+		}
 		base.Reason = reason
 		return base, true
 
 	case "ELF":
-		l, ok, reason := determineELFLength(r, size, c.offset)
+		l, conf, ok, reason := determineELFLength(r, size, c.offset)
 		if !ok {
 			return Result{}, false
 		}
 		base.Length = l
-		base.LengthConfirmed = l > 0 && l <= size-c.offset
+		base.LengthConfirmed = conf && l > 0 && l <= size-c.offset
 		base.Confidence = 95
+		if !base.LengthConfirmed {
+			base.Confidence = 55
+		}
 		base.Reason = reason
 		return base, true
 
@@ -657,7 +702,7 @@ func (s *scanState) evaluateCandidate(r io.ReaderAt, size int64, c rawCandidate,
 		return base, true
 
 	case "GZIP":
-		l, conf, ok, reason, warn := determineGzipLength(r, size, c.offset, s.opts)
+		l, conf, ok, skipRec, reason, warn := determineGzipLength(r, size, c.offset, s.opts)
 		if warn != "" {
 			s.addWarning(fmt.Sprintf("0x%X GZIP: %s", c.offset, warn))
 		}
@@ -666,6 +711,7 @@ func (s *scanState) evaluateCandidate(r io.ReaderAt, size int64, c rawCandidate,
 		}
 		base.Length = l
 		base.LengthConfirmed = conf
+		base.skipRecurse = skipRec
 		base.Confidence = 94
 		if !conf {
 			base.Confidence = 45
@@ -674,7 +720,7 @@ func (s *scanState) evaluateCandidate(r io.ReaderAt, size int64, c rawCandidate,
 		return base, true
 
 	case "ZLIB":
-		l, ok, reason, warn := determineZlibLength(r, size, c.offset, s.opts)
+		l, conf, ok, skipRec, reason, warn := determineZlibLength(r, size, c.offset, s.opts)
 		if warn != "" {
 			s.addWarning(fmt.Sprintf("0x%X ZLIB: %s", c.offset, warn))
 		}
@@ -682,8 +728,12 @@ func (s *scanState) evaluateCandidate(r io.ReaderAt, size int64, c rawCandidate,
 			return Result{}, false
 		}
 		base.Length = l
-		base.LengthConfirmed = true
+		base.LengthConfirmed = conf
+		base.skipRecurse = skipRec
 		base.Confidence = 88
+		if !conf {
+			base.Confidence = 45
+		}
 		base.Reason = reason
 		return base, true
 
@@ -920,48 +970,65 @@ func determineBMPLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 	bfSize := int64(binary.LittleEndian.Uint32(hdr[2:6]))
 	bfOffBits := int64(binary.LittleEndian.Uint32(hdr[10:14]))
 	dibSize := binary.LittleEndian.Uint32(hdr[14:18])
+	width := int32(binary.LittleEndian.Uint32(hdr[18:22]))
+	height := int32(binary.LittleEndian.Uint32(hdr[22:26]))
 	planes := binary.LittleEndian.Uint16(hdr[26:28])
 	bpp := binary.LittleEndian.Uint16(hdr[28:30])
+	compression := binary.LittleEndian.Uint32(hdr[30:34])
 
 	if dibSize != 40 && dibSize != 52 && dibSize != 56 && dibSize != 108 && dibSize != 124 {
+		return 0, false, ""
+	}
+	if width <= 0 || width > 65536 || height == 0 || height == math.MinInt32 {
+		return 0, false, ""
+	}
+	absH := height
+	if absH < 0 {
+		absH = -absH
+	}
+	if absH > 65536 {
 		return 0, false, ""
 	}
 	if planes != 1 || (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) {
 		return 0, false, ""
 	}
-	if bfSize < 54 || bfOffBits < 54 || bfOffBits > bfSize {
+	if compression > 6 && (compression < 11 || compression > 13) {
+		return 0, false, ""
+	}
+	minHdr := 14 + int64(dibSize)
+	if bfSize < minHdr || bfOffBits < minHdr || bfOffBits > bfSize {
 		return 0, false, ""
 	}
 	if bfSize > size-off {
 		return 0, true, fmt.Sprintf("BMP 헤더 크기(%d B)가 파일 끝을 초과 (잘림)", bfSize)
 	}
-	return bfSize, true, fmt.Sprintf("BMP 헤더 bfSize=%d B (%d bpp) 확정", bfSize, bpp)
+	return bfSize, true, fmt.Sprintf("BMP 헤더 bfSize=%d B (%dx%d %d bpp) 확정", bfSize, width, absH, bpp)
 }
 
-func determinePELength(r io.ReaderAt, size, off int64) (int64, bool, string) {
+func determinePELength(r io.ReaderAt, size, off int64) (int64, bool, bool, string) {
 	avail := size - off
 	if avail < 64 {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	var dos [64]byte
 	if err := readFullAt(r, dos[:], off); err != nil {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	lfanew := int64(binary.LittleEndian.Uint32(dos[60:64]))
 	if lfanew < 64 || lfanew > avail-24 {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	var nt [24]byte
 	if err := readFullAt(r, nt[:], off+lfanew); err != nil {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	if !bytes.Equal(nt[0:4], []byte{'P', 'E', 0, 0}) {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	numSec := int(binary.LittleEndian.Uint16(nt[6:8]))
 	optSize := int64(binary.LittleEndian.Uint16(nt[20:22]))
 	if optSize < 24 || lfanew+24+optSize > avail {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 
 	optRead := optSize
@@ -970,17 +1037,24 @@ func determinePELength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 	}
 	opt := make([]byte, optRead)
 	if err := readFullAt(r, opt, off+lfanew+24); err != nil {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	magic := binary.LittleEndian.Uint16(opt[0:2])
 	if magic != 0x10B && magic != 0x20B {
-		return 0, false, ""
+		return 0, false, false, ""
+	}
+	peKind := "PE32"
+	if magic == 0x20B {
+		peKind = "PE32+"
 	}
 
+	truncated := false
 	maxEnd := lfanew + 24 + optSize
 	if len(opt) >= 64 {
 		hdrSz := int64(binary.LittleEndian.Uint32(opt[60:64]))
-		if hdrSz > maxEnd && hdrSz <= avail {
+		if hdrSz > avail {
+			truncated = true
+		} else if hdrSz > maxEnd {
 			maxEnd = hdrSz
 		}
 	}
@@ -993,8 +1067,12 @@ func determinePELength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 	if len(opt) >= secDirOff+8 {
 		certOff := int64(binary.LittleEndian.Uint32(opt[secDirOff : secDirOff+4]))
 		certSz := int64(binary.LittleEndian.Uint32(opt[secDirOff+4 : secDirOff+8]))
-		if certOff > 0 && certSz > 0 && certOff <= avail && certSz <= avail-certOff && certOff+certSz > maxEnd {
-			maxEnd = certOff + certSz
+		if certOff > 0 && certSz > 0 {
+			if certOff > avail || certSz > avail-certOff {
+				truncated = true
+			} else if certOff+certSz > maxEnd {
+				maxEnd = certOff + certSz
+			}
 		}
 	}
 
@@ -1002,14 +1080,17 @@ func determinePELength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 	secCap := numSec
 	if secCap > 128 {
 		secCap = 128
+		truncated = true
 	}
 	var secHdr [40]byte
 	for i := 0; i < secCap; i++ {
 		so := secTable + int64(i)*40
-		if so+40 > avail {
+		if so > avail || avail-so < 40 {
+			truncated = true
 			break
 		}
 		if err := readFullAt(r, secHdr[:], off+so); err != nil {
+			truncated = true
 			break
 		}
 		if so+40 > maxEnd {
@@ -1017,33 +1098,36 @@ func determinePELength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 		}
 		rawSz := int64(binary.LittleEndian.Uint32(secHdr[16:20]))
 		rawPtr := int64(binary.LittleEndian.Uint32(secHdr[20:24]))
-		if rawSz > 0 && rawPtr <= avail && rawSz <= avail-rawPtr && rawPtr+rawSz > maxEnd {
-			maxEnd = rawPtr + rawSz
+		if rawSz > 0 {
+			if rawPtr > avail || rawSz > avail-rawPtr {
+				truncated = true
+			} else if rawPtr+rawSz > maxEnd {
+				maxEnd = rawPtr + rawSz
+			}
 		}
+	}
+	if truncated {
+		return 0, false, true, fmt.Sprintf("%s 헤더/섹션(%d개) 범위가 EOF 초과 (잘림 — 길이 미확정)", peKind, numSec)
 	}
 	if maxEnd > avail {
 		maxEnd = avail
 	}
-	peKind := "PE32"
-	if magic == 0x20B {
-		peKind = "PE32+"
-	}
-	return maxEnd, true, fmt.Sprintf("%s 헤더/섹션(%d개) 기반 최대 범위 확정", peKind, numSec)
+	return maxEnd, true, true, fmt.Sprintf("%s 헤더/섹션(%d개) 기반 최대 범위 확정", peKind, numSec)
 }
 
-func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
+func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, bool, string) {
 	avail := size - off
 	if avail < 52 {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	var ident [16]byte
 	if err := readFullAt(r, ident[:], off); err != nil {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	class := ident[4]
 	dataEnc := ident[5]
 	if (class != 1 && class != 2) || (dataEnc != 1 && dataEnc != 2) {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	is64 := class == 2
 	hdrLen := int64(52)
@@ -1051,7 +1135,7 @@ func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 		hdrLen = 64
 	}
 	if avail < hdrLen {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 	var bo binary.ByteOrder = binary.LittleEndian
 	if dataEnc == 2 {
@@ -1060,7 +1144,7 @@ func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 
 	hdr := make([]byte, hdrLen)
 	if err := readFullAt(r, hdr, off); err != nil {
-		return 0, false, ""
+		return 0, false, false, ""
 	}
 
 	var ePHOff, eSHOff uint64
@@ -1083,11 +1167,17 @@ func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 
 	maxEnd := uint64(hdrLen)
 	uAvail := uint64(avail)
+	truncated := false
 	updateMax := func(start, length uint64) {
-		if start <= uAvail && length <= uAvail-start {
-			if start+length > maxEnd {
-				maxEnd = start + length
-			}
+		if length == 0 {
+			return
+		}
+		if start > uAvail || length > uAvail-start {
+			truncated = true
+			return
+		}
+		if start+length > maxEnd {
+			maxEnd = start + length
 		}
 	}
 
@@ -1099,15 +1189,23 @@ func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 		cnt := int(ePHNum)
 		if cnt > 256 {
 			cnt = 256
+			truncated = true
 		}
 		phBuf := make([]byte, minPH)
 		for i := 0; i < cnt; i++ {
-			po := ePHOff + uint64(i)*uint64(ePHEnt)
-			if po > uAvail || uAvail-po < uint64(ePHEnt) {
+			delta := uint64(i) * uint64(ePHEnt)
+			if ePHOff > uAvail || delta > uAvail-ePHOff {
+				truncated = true
+				break
+			}
+			po := ePHOff + delta
+			if uAvail-po < uint64(ePHEnt) {
+				truncated = true
 				break
 			}
 			updateMax(po, uint64(ePHEnt))
 			if err := readFullAt(r, phBuf, off+int64(po)); err != nil {
+				truncated = true
 				break
 			}
 			var pOff, pFileSz uint64
@@ -1130,15 +1228,23 @@ func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 		cnt := int(eSHNum)
 		if cnt > 512 {
 			cnt = 512
+			truncated = true
 		}
 		shBuf := make([]byte, minSH)
 		for i := 0; i < cnt; i++ {
-			so := eSHOff + uint64(i)*uint64(eSHEnt)
-			if so > uAvail || uAvail-so < uint64(eSHEnt) {
+			delta := uint64(i) * uint64(eSHEnt)
+			if eSHOff > uAvail || delta > uAvail-eSHOff {
+				truncated = true
+				break
+			}
+			so := eSHOff + delta
+			if uAvail-so < uint64(eSHEnt) {
+				truncated = true
 				break
 			}
 			updateMax(so, uint64(eSHEnt))
 			if err := readFullAt(r, shBuf, off+int64(so)); err != nil {
+				truncated = true
 				break
 			}
 			shType := bo.Uint32(shBuf[4:8])
@@ -1161,7 +1267,10 @@ func determineELFLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
 	if is64 {
 		kind = "ELF64"
 	}
-	return int64(maxEnd), true, fmt.Sprintf("%s 헤더/PH(%d)/SH(%d) 기반 최대 범위 확정", kind, ePHNum, eSHNum)
+	if truncated {
+		return 0, false, true, fmt.Sprintf("%s 헤더/PH(%d)/SH(%d) 범위가 EOF 초과 (잘림 — 길이 미확정)", kind, ePHNum, eSHNum)
+	}
+	return int64(maxEnd), true, true, fmt.Sprintf("%s 헤더/PH(%d)/SH(%d) 기반 최대 범위 확정", kind, ePHNum, eSHNum)
 }
 
 func determineSquashFSLength(r io.ReaderAt, size, off int64) (int64, bool, string) {
@@ -1218,6 +1327,7 @@ func determineZIPLength(r io.ReaderAt, size, off int64) (int64, bool, bool, stri
 	if scanMax > maxZIPScanWindow {
 		scanMax = maxZIPScanWindow
 	}
+	lfhMinEnd := uint64(30 + nameLen + extraLen)
 	chunk := make([]byte, 64*1024+22)
 	for rel := int64(30); rel < scanMax; rel += 64 * 1024 {
 		toRead := int64(len(chunk))
@@ -1240,14 +1350,37 @@ func determineZIPLength(r io.ReaderAt, size, off int64) (int64, bool, bool, stri
 				if totalLen > avail {
 					continue
 				}
-				// Validate CD points to PK\x01\x02 relative to ZIP start (or empty archive)
-				if entries == 0 && cdSize == 0 {
-					return totalLen, true, true, "ZIP EOCD(빈 아카이브) 확정"
+				// We started from a Local File Header (PK\x03\x04), so an empty-archive EOCD (entries==0, cdSize==0)
+				// cannot belong to this ZIP (likely a Stored inner empty ZIP!).
+				if entries == 0 || cdSize == 0 {
+					continue
 				}
-				if cdOff < uint64(eocdRel) && cdSize <= uint64(eocdRel)-cdOff {
+				// Standard ZIP: Central Directory must sit strictly after first LFH and immediately precede EOCD.
+				if cdOff >= lfhMinEnd && cdOff < uint64(eocdRel) && cdSize == uint64(eocdRel)-cdOff {
 					var cdSig [4]byte
 					if readFullAt(r, cdSig[:], off+int64(cdOff)) == nil && bytes.Equal(cdSig[:], []byte{'P', 'K', 0x01, 0x02}) {
 						return totalLen, true, true, fmt.Sprintf("ZIP EOCD 기반 확정 (%d개 엔트리)", entries)
+					}
+				}
+				// ZIP64: verify 20-byte ZIP64 EOCD Locator (PK\x06\x07) directly before EOCD and PK\x06\x06 adjacency.
+				if eocdRel >= 20 {
+					var loc [20]byte
+					if readFullAt(r, loc[:], off+eocdRel-20) == nil && bytes.Equal(loc[0:4], []byte{'P', 'K', 0x06, 0x07}) {
+						z64Off := binary.LittleEndian.Uint64(loc[8:16])
+						if z64Off >= lfhMinEnd && z64Off+56 <= uint64(eocdRel-20) {
+							var z64 [56]byte
+							if readFullAt(r, z64[:], off+int64(z64Off)) == nil && bytes.Equal(z64[0:4], []byte{'P', 'K', 0x06, 0x06}) {
+								z64Entries := binary.LittleEndian.Uint64(z64[32:40])
+								z64CDSize := binary.LittleEndian.Uint64(z64[40:48])
+								z64CDOff := binary.LittleEndian.Uint64(z64[48:56])
+								if z64Entries > 0 && z64CDOff >= lfhMinEnd && z64CDOff < z64Off && z64CDSize == z64Off-z64CDOff {
+									var cdSig [4]byte
+									if readFullAt(r, cdSig[:], off+int64(z64CDOff)) == nil && bytes.Equal(cdSig[:], []byte{'P', 'K', 0x01, 0x02}) {
+										return totalLen, true, true, fmt.Sprintf("ZIP64 EOCD 기반 확정 (%d개 엔트리)", z64Entries)
+									}
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1283,66 +1416,126 @@ func (c *countingReader) ReadByte() (byte, error) {
 	return b, err
 }
 
-func determineGzipLength(r io.ReaderAt, size, off int64, opts Options) (int64, bool, bool, string, string) {
+func clampRatioCap(readCap int64, compSize uint64, maxRatio int) int64 {
+	if compSize == 0 || maxRatio <= 0 || readCap <= 0 {
+		return readCap
+	}
+	if compSize > uint64(math.MaxInt64/int64(maxRatio)) {
+		return readCap
+	}
+	maxByRatio := int64(compSize) * int64(maxRatio)
+	if maxByRatio < 4095 {
+		// Outputs under 4096 B are exempt from ratio blocking.
+		maxByRatio = 4095
+	}
+	if maxByRatio < readCap {
+		return maxByRatio
+	}
+	return readCap
+}
+
+// probeDecompressStream reads a GZIP/ZLIB stream into a scratch buffer while dynamically enforcing
+// both MaxDecompBytes and countingReader-based high compression ratio cutoffs before full expansion.
+func probeDecompressStream(rc io.ReadCloser, cr *countingReader, opts Options) (written int64, hitSizeCap bool, hitRatioCap bool, ratioDetected int64, err error) {
+	var scratch [32 * 1024]byte
+	for {
+		n, rerr := rc.Read(scratch[:])
+		if n > 0 {
+			written += int64(n)
+			if written > opts.MaxDecompBytes {
+				_ = rc.Close()
+				return written, true, false, 0, nil
+			}
+			// Dynamic countingReader-based ratio guard to abort multi-megabyte bombs early.
+			if cr.read > 0 {
+				curRatio := written / cr.read
+				if (written >= 256*1024 && curRatio > int64(opts.MaxCompRatio)*4) ||
+					(written >= 1024*1024 && curRatio > int64(opts.MaxCompRatio)) {
+					_ = rc.Close()
+					return written, false, true, curRatio, nil
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = rc.Close()
+			return written, false, false, 0, rerr
+		}
+	}
+	if cerr := rc.Close(); cerr != nil {
+		return written, false, false, 0, cerr
+	}
+	return written, false, false, 0, nil
+}
+
+func determineGzipLength(r io.ReaderAt, size, off int64, opts Options) (int64, bool, bool, bool, string, string) {
 	avail := size - off
 	if avail < 18 {
-		return 0, false, false, "", ""
+		return 0, false, false, false, "", ""
 	}
 	sr := io.NewSectionReader(r, off, avail)
 	cr := newCountingReader(sr)
 	gz, err := gzip.NewReader(cr)
 	if err != nil {
-		return 0, false, false, "", ""
+		return 0, false, false, false, "", ""
 	}
 	gz.Multistream(false)
 
-	written, derr := io.Copy(io.Discard, io.LimitReader(gz, opts.MaxDecompBytes+1))
-	cerr := gz.Close()
-	if written > opts.MaxDecompBytes {
-		return 0, false, true, "GZIP 압축 해제 크기 상한 초과 (길이 미확정)", fmt.Sprintf("최대 비압축 출력 크기(%d MiB) 초과로 차단", opts.MaxDecompBytes/(1024*1024))
+	written, hitSize, hitRatio, detRatio, derr := probeDecompressStream(gz, cr, opts)
+	if hitSize {
+		return 0, false, true, true, "GZIP 압축 해제 크기 상한 초과 (길이 미확정)", fmt.Sprintf("최대 비압축 출력 크기(%d MiB) 초과로 차단", opts.MaxDecompBytes/(1024*1024))
 	}
-	if derr != nil || cerr != nil {
-		return 0, false, false, "", ""
+	if hitRatio {
+		return 0, false, true, true, fmt.Sprintf("GZIP 고압축비 폭탄 의심 (%d:1 조기 차단, 길이 미확정)", detRatio),
+			fmt.Sprintf("압축비 상한(%d:1) 초과 (감지 %d:1) — 조기 차단 및 재귀 해제 생략", opts.MaxCompRatio, detRatio)
+	}
+	if derr != nil {
+		return 0, false, false, false, "", ""
 	}
 	compLen := cr.read
 	if compLen < 18 || compLen > avail {
-		return 0, false, false, "", ""
+		return 0, false, false, false, "", ""
 	}
 	if compLen > 0 && written >= 4096 && written/compLen > int64(opts.MaxCompRatio) {
-		return compLen, true, true, fmt.Sprintf("GZIP 스트림 확정 (원본 %d B, 고압축비 %d:1 경고)", written, written/compLen),
+		return compLen, true, true, true, fmt.Sprintf("GZIP 스트림 확정 (원본 %d B, 고압축비 %d:1 경고)", written, written/compLen),
 			fmt.Sprintf("압축비 상한(%d:1) 초과 (감지 %d:1) — 재귀 해제 차단", opts.MaxCompRatio, written/compLen)
 	}
-	return compLen, true, true, fmt.Sprintf("GZIP 실제 디코딩 확정 (압축 %d B -> 원본 %d B)", compLen, written), ""
+	return compLen, true, true, false, fmt.Sprintf("GZIP 실제 디코딩 확정 (압축 %d B -> 원본 %d B)", compLen, written), ""
 }
 
-func determineZlibLength(r io.ReaderAt, size, off int64, opts Options) (int64, bool, string, string) {
+func determineZlibLength(r io.ReaderAt, size, off int64, opts Options) (int64, bool, bool, bool, string, string) {
 	avail := size - off
 	if avail < 8 {
-		return 0, false, "", ""
+		return 0, false, false, false, "", ""
 	}
 	sr := io.NewSectionReader(r, off, avail)
 	cr := newCountingReader(sr)
 	zr, err := zlib.NewReader(cr)
 	if err != nil {
-		return 0, false, "", ""
+		return 0, false, false, false, "", ""
 	}
-	written, derr := io.Copy(io.Discard, io.LimitReader(zr, opts.MaxDecompBytes+1))
-	cerr := zr.Close()
-	if written > opts.MaxDecompBytes {
-		return 0, false, "", fmt.Sprintf("ZLIB 최대 비압축 출력 크기(%d MiB) 초과로 차단", opts.MaxDecompBytes/(1024*1024))
+	written, hitSize, hitRatio, detRatio, derr := probeDecompressStream(zr, cr, opts)
+	if hitSize {
+		return 0, false, false, true, "", fmt.Sprintf("ZLIB 최대 비압축 출력 크기(%d MiB) 초과로 차단", opts.MaxDecompBytes/(1024*1024))
 	}
-	if derr != nil || cerr != nil || written <= 0 {
-		return 0, false, "", ""
+	if hitRatio {
+		return 0, false, true, true, fmt.Sprintf("ZLIB 고압축비 폭탄 의심 (%d:1 조기 차단, 길이 미확정)", detRatio),
+			fmt.Sprintf("압축비 상한(%d:1) 초과 (감지 %d:1) — 조기 차단 및 재귀 해제 생략", opts.MaxCompRatio, detRatio)
+	}
+	if derr != nil || written <= 0 {
+		return 0, false, false, false, "", ""
 	}
 	compLen := cr.read
 	if compLen < 6 || compLen > avail {
-		return 0, false, "", ""
+		return 0, false, false, false, "", ""
 	}
 	if compLen > 0 && written >= 4096 && written/compLen > int64(opts.MaxCompRatio) {
-		return compLen, true, fmt.Sprintf("ZLIB 스트림 확정 (원본 %d B, 고압축비 %d:1 경고)", written, written/compLen),
+		return compLen, true, true, true, fmt.Sprintf("ZLIB 스트림 확정 (원본 %d B, 고압축비 %d:1 경고)", written, written/compLen),
 			fmt.Sprintf("압축비 상한(%d:1) 초과 (감지 %d:1) — 재귀 해제 차단", opts.MaxCompRatio, written/compLen)
 	}
-	return compLen, true, fmt.Sprintf("ZLIB 실제 디코딩 확정 (압축 %d B -> 원본 %d B)", compLen, written), ""
+	return compLen, true, true, false, fmt.Sprintf("ZLIB 실제 디코딩 확정 (압축 %d B -> 원본 %d B)", compLen, written), ""
 }
 
 // --- Recursive Container Extraction ---
@@ -1358,7 +1551,14 @@ func (s *scanState) recurseCompressed(r io.ReaderAt, parent *Result) {
 		readCap = remBudget
 	}
 
-	raw, err := decompressStream(r, parent.Offset, parent.Length, parent.Format, readCap, s.opts.MaxCompRatio)
+	raw, consumed, err := decompressStream(r, parent.Offset, parent.Length, parent.Format, readCap, s.opts.MaxCompRatio)
+	if consumed > 0 {
+		deduct := consumed
+		if deduct > readCap {
+			deduct = readCap
+		}
+		s.totalExtracted += deduct
+	}
 	if err != nil {
 		s.addWarning(fmt.Sprintf("%s 재귀 해제 차단: %v", parent.SourcePath, err))
 		return
@@ -1366,7 +1566,6 @@ func (s *scanState) recurseCompressed(r io.ReaderAt, parent *Result) {
 	if len(raw) == 0 {
 		return
 	}
-	s.totalExtracted += int64(len(raw))
 
 	nextSteps := make([]extractStep, len(parent.steps)+1)
 	copy(nextSteps, parent.steps)
@@ -1408,16 +1607,30 @@ func (s *scanState) recurseZIP(r io.ReaderAt, parent *Result) {
 		if readCap > remBudget {
 			readCap = remBudget
 		}
+		effCap := clampRatioCap(readCap, f.CompressedSize64, s.opts.MaxCompRatio)
+		ratioClamped := effCap < readCap
 
 		rc, oerr := f.Open()
 		if oerr != nil {
 			s.addWarning(fmt.Sprintf("%s/%s 열기 실패: %v", parent.SourcePath, f.Name, oerr))
 			continue
 		}
-		data, rerr := io.ReadAll(io.LimitReader(rc, readCap+1))
+		data, rerr := io.ReadAll(io.LimitReader(rc, effCap+1))
 		cerr := rc.Close()
-		if int64(len(data)) > readCap {
-			s.addWarning(fmt.Sprintf("%s/%s: 비압축 출력 크기 상한 초과로 차단", parent.SourcePath, f.Name))
+
+		// Always charge decompressed bytes against the cumulative budget, even if blocked.
+		deduct := int64(len(data))
+		if deduct > readCap {
+			deduct = readCap
+		}
+		s.totalExtracted += deduct
+
+		if int64(len(data)) > effCap {
+			if ratioClamped {
+				s.addWarning(fmt.Sprintf("%s/%s: 압축비 상한(%d:1) 초과로 차단", parent.SourcePath, f.Name, s.opts.MaxCompRatio))
+			} else {
+				s.addWarning(fmt.Sprintf("%s/%s: 비압축 출력 크기 상한 초과로 차단", parent.SourcePath, f.Name))
+			}
 			continue
 		}
 		if rerr != nil || cerr != nil {
@@ -1428,18 +1641,14 @@ func (s *scanState) recurseZIP(r io.ReaderAt, parent *Result) {
 			s.addWarning(fmt.Sprintf("%s/%s: 압축비 상한(%d:1) 초과로 차단", parent.SourcePath, f.Name, s.opts.MaxCompRatio))
 			continue
 		}
-		s.totalExtracted += int64(len(data))
 
 		entrySteps := make([]extractStep, len(parent.steps)+1)
 		copy(entrySteps, parent.steps)
-		entrySteps[len(parent.steps)] = extractStep{Kind: "ZIP_ENTRY", EntryName: f.Name}
+		entrySteps[len(parent.steps)] = extractStep{Kind: "ZIP_ENTRY", EntryName: f.Name, EntryIndex: idx}
 
 		entryPath := fmt.Sprintf("%s -> %s", parent.SourcePath, f.Name)
 		childSig := analyzer.DetectFileSignature(data)
-		ext := filepath.Ext(f.Name)
-		if ext == "" {
-			ext = ".bin"
-		}
+		ext := sanitizeExtension(filepath.Ext(f.Name))
 		entryNode := Result{
 			ID:              s.allocID(),
 			ParentID:        parent.ID,
@@ -1466,10 +1675,13 @@ func (s *scanState) recurseZIP(r io.ReaderAt, parent *Result) {
 	}
 }
 
-func decompressStream(r io.ReaderAt, off, length int64, format string, maxBytes int64, maxRatio int) ([]byte, error) {
+func decompressStream(r io.ReaderAt, off, length int64, format string, maxBytes int64, maxRatio int) ([]byte, int64, error) {
 	if length <= 0 || maxBytes <= 0 {
-		return nil, errors.New("유효하지 않은 스트림 길이 또는 상한")
+		return nil, 0, errors.New("유효하지 않은 스트림 길이 또는 상한")
 	}
+	effCap := clampRatioCap(maxBytes, uint64(length), maxRatio)
+	ratioClamped := effCap < maxBytes
+
 	sr := io.NewSectionReader(r, off, length)
 	var rc io.ReadCloser
 	var err error
@@ -1477,34 +1689,38 @@ func decompressStream(r io.ReaderAt, off, length int64, format string, maxBytes 
 	case "GZIP":
 		gz, gerr := gzip.NewReader(sr)
 		if gerr != nil {
-			return nil, gerr
+			return nil, 0, gerr
 		}
 		gz.Multistream(false)
 		rc = gz
 	case "ZLIB":
 		rc, err = zlib.NewReader(sr)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	default:
-		return nil, fmt.Errorf("재귀 해제를 지원하지 않는 포맷: %s", format)
+		return nil, 0, fmt.Errorf("재귀 해제를 지원하지 않는 포맷: %s", format)
 	}
 
-	out, rerr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	out, rerr := io.ReadAll(io.LimitReader(rc, effCap+1))
 	cerr := rc.Close()
-	if int64(len(out)) > maxBytes {
-		return nil, fmt.Errorf("비압축 출력 크기 상한(%d B) 초과", maxBytes)
+	consumed := int64(len(out))
+	if int64(len(out)) > effCap {
+		if ratioClamped {
+			return nil, consumed, fmt.Errorf("압축비 상한(%d:1) 초과로 차단", maxRatio)
+		}
+		return nil, consumed, fmt.Errorf("비압축 출력 크기 상한(%d B) 초과", maxBytes)
 	}
 	if rerr != nil {
-		return nil, rerr
+		return nil, consumed, rerr
 	}
 	if cerr != nil {
-		return nil, cerr
+		return nil, consumed, cerr
 	}
 	if length > 0 && len(out) >= 4096 && int64(len(out))/length > int64(maxRatio) {
-		return nil, fmt.Errorf("압축비 상한(%d:1) 초과 (감지 %d:1)", maxRatio, int64(len(out))/length)
+		return nil, consumed, fmt.Errorf("압축비 상한(%d:1) 초과 (감지 %d:1)", maxRatio, int64(len(out))/length)
 	}
-	return out, nil
+	return out, consumed, nil
 }
 
 // ExtractItem reconstructs the exact payload bytes of a top-level or nested carved Result on demand
@@ -1551,7 +1767,7 @@ func ExtractItem(r io.ReaderAt, size int64, item Result, opts Options) ([]byte, 
 			curSize = int64(len(curData))
 
 		case "GZIP", "ZLIB":
-			dec, err := decompressStream(curR, 0, curSize, st.Kind, opts.MaxDecompBytes, opts.MaxCompRatio)
+			dec, _, err := decompressStream(curR, 0, curSize, st.Kind, opts.MaxDecompBytes, opts.MaxCompRatio)
 			if err != nil {
 				return nil, err
 			}
@@ -1564,37 +1780,46 @@ func ExtractItem(r io.ReaderAt, size int64, item Result, opts Options) ([]byte, 
 			if err != nil {
 				return nil, err
 			}
-			found := false
-			for _, f := range zr.File {
-				if f.Name == st.EntryName {
-					rc, oerr := f.Open()
-					if oerr != nil {
-						return nil, oerr
+			var target *zip.File
+			if st.EntryIndex >= 0 && st.EntryIndex < len(zr.File) && zr.File[st.EntryIndex].Name == st.EntryName {
+				target = zr.File[st.EntryIndex]
+			} else {
+				for _, f := range zr.File {
+					if f.Name == st.EntryName {
+						target = f
+						break
 					}
-					dec, rerr := io.ReadAll(io.LimitReader(rc, opts.MaxDecompBytes+1))
-					cerr := rc.Close()
-					if int64(len(dec)) > opts.MaxDecompBytes {
-						return nil, fmt.Errorf("ZIP 엔트리 '%s' 해제 크기 상한 초과", f.Name)
-					}
-					if rerr != nil {
-						return nil, rerr
-					}
-					if cerr != nil {
-						return nil, cerr
-					}
-					if f.CompressedSize64 > 0 && len(dec) >= 4096 && uint64(len(dec))/f.CompressedSize64 > uint64(opts.MaxCompRatio) {
-						return nil, fmt.Errorf("ZIP 엔트리 '%s' 압축비 상한 초과", f.Name)
-					}
-					curData = dec
-					curR = bytes.NewReader(curData)
-					curSize = int64(len(curData))
-					found = true
-					break
 				}
 			}
-			if !found {
+			if target == nil {
 				return nil, fmt.Errorf("ZIP 엔트리 %q를 찾을 수 없습니다", st.EntryName)
 			}
+			effCap := clampRatioCap(opts.MaxDecompBytes, target.CompressedSize64, opts.MaxCompRatio)
+			ratioClamped := effCap < opts.MaxDecompBytes
+			rc, oerr := target.Open()
+			if oerr != nil {
+				return nil, oerr
+			}
+			dec, rerr := io.ReadAll(io.LimitReader(rc, effCap+1))
+			cerr := rc.Close()
+			if int64(len(dec)) > effCap {
+				if ratioClamped {
+					return nil, fmt.Errorf("ZIP 엔트리 '%s' 압축비 상한 초과", target.Name)
+				}
+				return nil, fmt.Errorf("ZIP 엔트리 '%s' 해제 크기 상한 초과", target.Name)
+			}
+			if rerr != nil {
+				return nil, rerr
+			}
+			if cerr != nil {
+				return nil, cerr
+			}
+			if target.CompressedSize64 > 0 && len(dec) >= 4096 && uint64(len(dec))/target.CompressedSize64 > uint64(opts.MaxCompRatio) {
+				return nil, fmt.Errorf("ZIP 엔트리 '%s' 압축비 상한 초과", target.Name)
+			}
+			curData = dec
+			curR = bytes.NewReader(curData)
+			curSize = int64(len(curData))
 		}
 	}
 
@@ -1628,10 +1853,7 @@ func ExtractAllToDir(r io.ReaderAt, size int64, rep Report, outDir string, opts 
 		if totalWritten+int64(len(payload)) > opts.MaxTotalBytes {
 			return exported, fmt.Errorf("총 추출 상한(%d MiB)을 초과해 중단했습니다", opts.MaxTotalBytes/(1024*1024))
 		}
-		ext := it.Extension
-		if ext == "" || strings.ContainsAny(ext, `/\:*?"<>|`) {
-			ext = ".bin"
-		}
+		ext := sanitizeExtension(it.Extension)
 		safeFmt := sanitizeFilenamePart(it.Format)
 		fileName := fmt.Sprintf("%03d_d%d_0x%08X_%s%s", idx+1, it.Depth, it.Offset, safeFmt, ext)
 		fullPath := filepath.Join(outDir, fileName)
@@ -1647,11 +1869,49 @@ func ExtractAllToDir(r io.ReaderAt, size int64, rep Report, outDir string, opts 
 	return exported, nil
 }
 
+func looksLikePDFContinuation(r io.ReaderAt, size, absOff int64) bool {
+	if absOff >= size {
+		return false
+	}
+	var peek [64]byte
+	toRead := int64(len(peek))
+	if toRead > size-absOff {
+		toRead = size - absOff
+	}
+	n, _ := r.ReadAt(peek[:toRead], absOff)
+	i := 0
+	for i < n && (peek[i] == ' ' || peek[i] == '\t' || peek[i] == '\r' || peek[i] == '\n') {
+		i++
+	}
+	if i >= n {
+		return false
+	}
+	rest := peek[i:n]
+	if bytes.HasPrefix(rest, []byte("%PDF-")) {
+		return false
+	}
+	if bytes.HasPrefix(rest, []byte("xref")) || rest[0] == '%' {
+		return true
+	}
+	// Incremental indirect object starts with "<digits> <digits> obj"
+	if rest[0] >= '0' && rest[0] <= '9' {
+		j := 0
+		for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+			j++
+		}
+		if j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+			return true
+		}
+	}
+	return false
+}
+
 func determinePDFLength(r io.ReaderAt, size, off int64) (int64, bool, bool, string) {
 	if size-off < 18 {
 		return 0, false, false, ""
 	}
 	const maxPDFScan = 64 * 1024 * 1024
+	const maxIncrementalGap = 4 * 1024 * 1024
 	rem := size - off
 	if rem > maxPDFScan {
 		rem = maxPDFScan
@@ -1661,6 +1921,9 @@ func determinePDFLength(r io.ReaderAt, size, off int64) (int64, bool, bool, stri
 	var lastEOFEnd int64 = -1
 
 	for rel := int64(0); rel < rem; rel += chunkSz {
+		if lastEOFEnd > 0 && rel-lastEOFEnd > maxIncrementalGap {
+			break
+		}
 		toRead := int64(chunkSz + 16)
 		if rel+toRead > rem {
 			toRead = rem - rel
@@ -1696,6 +1959,11 @@ func determinePDFLength(r io.ReaderAt, size, off int64) (int64, bool, bool, stri
 				eofEnd++
 			}
 			lastEOFEnd = eofEnd
+			// Only keep scanning past %%EOF if immediately followed by a PDF incremental update;
+			// prevents greedily swallowing subsequent unrelated embedded files.
+			if !looksLikePDFContinuation(r, size, off+eofEnd) {
+				return lastEOFEnd, true, true, fmt.Sprintf("PDF %%%%EOF 트레일러 확정 (%d B)", lastEOFEnd)
+			}
 			idx += j + 5
 		}
 	}
@@ -1831,14 +2099,32 @@ func determineEVTXLength(r io.ReaderAt, size, off int64) (int64, bool, bool, str
 	majVer := binary.LittleEndian.Uint16(hdr[38:40])
 	hdrBlkSz := int64(binary.LittleEndian.Uint16(hdr[40:42]))
 	numChunks := int64(binary.LittleEndian.Uint16(hdr[42:44]))
+	flags := binary.LittleEndian.Uint32(hdr[120:124])
 	if majVer != 3 || hdrBlkSz != 4096 {
 		return 0, false, false, ""
+	}
+	// Bit 0 (ELF_LOGFILE_HEADER_DIRTY): header chunk count is stale/unreliable on live dirty logs.
+	if (flags & 0x00000001) != 0 {
+		return 0, false, true, fmt.Sprintf("EVTX v3 Dirty 플래그 감지 — 헤더 청크 수(%d개) 신뢰 불가 (길이 미확정)", numChunks)
 	}
 	total := hdrBlkSz + numChunks*65536
 	if total <= size-off {
 		return total, true, true, fmt.Sprintf("EVTX v3 헤더(4096 B) + %d개 청크 확정", numChunks)
 	}
 	return 0, false, true, fmt.Sprintf("EVTX 헤더 크기(%d B)가 잔여 파일 범위 초과 (길이 미확정)", total)
+}
+
+func sanitizeExtension(ext string) string {
+	if len(ext) < 2 || len(ext) > 16 || ext[0] != '.' {
+		return ".bin"
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return ".bin"
+		}
+	}
+	return ext
 }
 
 func sanitizeFilenamePart(s string) string {

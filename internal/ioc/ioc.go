@@ -153,23 +153,45 @@ func ScanReader(r io.ReaderAt, size int64, opts Options) Report {
 	buf := make([]byte, allocLen)
 	seen := make(map[dedupKey]bool, 128)
 	var prevTail [2]byte
+	var maxEmittedEnd [3]int64 // [0]=ASCII, [1]=UTF-16LE, [2]=UTF-16BE
+	stopScanning := false
 
 	addFinding := func(f Finding) bool {
-		if len(rep.Findings) >= opts.MaxFindings {
-			rep.Truncated = true
-			return false
-		}
 		k := dedupKey{cat: f.Category, off: f.Offset}
 		if seen[k] {
 			return true
 		}
+		// Suppress 1-byte shifted UTF-16BE shadow of an already-emitted UTF-16LE finding.
+		if f.Encoding == "UTF-16BE" && seen[dedupKey{cat: f.Category, off: f.Offset + 1}] {
+			return true
+		}
+		if len(rep.Findings) >= opts.MaxFindings {
+			rep.Truncated = true
+			stopScanning = true
+			return false
+		}
 		seen[k] = true
 		rep.Findings = append(rep.Findings, f)
 		rep.Counts[f.Category]++
-		return len(rep.Findings) < opts.MaxFindings
+		endOff := f.Offset + int64(f.Length)
+		switch f.Encoding {
+		case "ASCII":
+			if endOff > maxEmittedEnd[0] {
+				maxEmittedEnd[0] = endOff
+			}
+		case "UTF-16LE":
+			if endOff > maxEmittedEnd[1] {
+				maxEmittedEnd[1] = endOff
+			}
+		case "UTF-16BE":
+			if endOff > maxEmittedEnd[2] {
+				maxEmittedEnd[2] = endOff
+			}
+		}
+		return true
 	}
 
-	for base := int64(0); base < limit && len(rep.Findings) < opts.MaxFindings; base += chunkSize {
+	for base := int64(0); base < limit && !stopScanning; base += chunkSize {
 		toRead := int64(chunkSize + overlap)
 		if base+toRead > limit {
 			toRead = limit - base
@@ -194,7 +216,13 @@ func ScanReader(r io.ReaderAt, size int64, opts Options) Report {
 			acceptBefore = n
 			reachedEnd = true
 		}
-		scanChunkStrings(buf[:n], base, acceptBefore, tail, addFinding)
+		chunkEmit := func(f Finding) bool {
+			if !reachedEnd && f.Offset >= base+int64(acceptBefore) {
+				return true
+			}
+			return addFinding(f)
+		}
+		scanChunkStrings(buf[:n], base, acceptBefore, tail, maxEmittedEnd, chunkEmit)
 		if reachedEnd {
 			break
 		}
@@ -214,7 +242,18 @@ func isPrintable(b byte) bool {
 	return b >= 32 && b <= 126
 }
 
-func scanChunkStrings(chunk []byte, base int64, acceptBefore int, prevTail []byte, emit func(Finding) bool) {
+func isIOCDelimiter(b byte) bool {
+	if b <= 32 || b >= 127 {
+		return true
+	}
+	switch b {
+	case '"', '\'', '<', '>', ',', ';', '(', ')', '[', ']', '{', '}', '|', '`', '=':
+		return true
+	}
+	return false
+}
+
+func scanChunkStrings(chunk []byte, base int64, acceptBefore int, prevTail []byte, maxEmittedEnd [3]int64, emit func(Finding) bool) {
 	n := len(chunk)
 	byteBefore := func(idx int) (byte, bool) {
 		if idx > 0 {
@@ -227,7 +266,7 @@ func scanChunkStrings(chunk []byte, base int64, acceptBefore int, prevTail []byt
 		return 0, false
 	}
 
-	// 1. ASCII candidate runs
+	// 1. ASCII candidate runs (including continuations of >4 KiB strings across 256 KiB chunk boundaries)
 	start := -1
 	for i := 0; i <= n; i++ {
 		var b byte
@@ -240,8 +279,28 @@ func scanChunkStrings(chunk []byte, base int64, acceptBefore int, prevTail []byt
 			}
 		} else {
 			if start >= 0 && start < acceptBefore && (i-start) >= 6 {
-				if pb, ok := byteBefore(start); !ok || !isPrintable(pb) {
-					if !extractFromText(string(chunk[start:i]), base+int64(start), 1, "ASCII", emit) {
+				runStart := start
+				if start == 0 {
+					if pb, ok := byteBefore(0); ok && isPrintable(pb) {
+						// Mid-run crossing chunk boundary: advance past already-emitted span / partial token
+						// instead of dropping the entire remainder of the long string.
+						if maxEmittedEnd[0] > base {
+							adv := maxEmittedEnd[0] - base
+							if adv > int64(i) {
+								runStart = i
+							} else if int(adv) > runStart {
+								runStart = int(adv)
+							}
+						}
+						if runStart == 0 && !isIOCDelimiter(pb) {
+							for runStart < i && !isIOCDelimiter(chunk[runStart]) {
+								runStart++
+							}
+						}
+					}
+				}
+				if runStart < acceptBefore && (i-runStart) >= 6 {
+					if !extractFromText(string(chunk[runStart:i]), base+int64(runStart), 1, "ASCII", emit) {
 						return
 					}
 				}
@@ -262,18 +321,39 @@ func scanChunkStrings(chunk []byte, base int64, acceptBefore int, prevTail []byt
 			if uStart < acceptBefore && sb.Len() >= 6 {
 				p2, ok2 := byteBefore(uStart - 1)
 				p1, ok1 := byteBefore(uStart)
-				if ok1 && ok2 && isPrintable(p2) && p1 == 0 {
+
+				// Skip genuine UTF-16BE shadow: 0x00 before uStart AND a lone printable trailing UTF-16BE char at chunk[i]
+				// (but do NOT misclassify UTF-16LE followed immediately by a multi-char ASCII string!).
+				if ok1 && p1 == 0 && i < n && isPrintable(chunk[i]) && (i+1 >= n || !isPrintable(chunk[i+1])) {
 					continue
 				}
-				if ok1 && p1 == 0 && i < n && isPrintable(chunk[i]) {
+				// Skip odd-offset UTF-16LE shadow of even-aligned UTF-16BE unless clearly NUL-terminated as UTF-16LE (00 00 00).
+				if (base+int64(uStart))%2 != 0 && ok1 && p1 == 0 && !(i+1 < n && chunk[i] == 0 && chunk[i+1] == 0) {
 					continue
 				}
-				// Skip odd-offset UTF-16LE shadow of an even-aligned UTF-16BE string
-				if (base+int64(uStart))%2 != 0 && ok1 && p1 == 0 {
-					continue
+
+				txt := sb.String()
+				skipChars := 0
+				if uStart <= 1 && ok1 && ok2 && isPrintable(p2) && p1 == 0 {
+					// Continuation of a long UTF-16LE run crossing chunk boundary
+					if maxEmittedEnd[1] > base+int64(uStart) {
+						adv := int((maxEmittedEnd[1] - (base + int64(uStart)) + 1) / 2)
+						if adv > len(txt) {
+							skipChars = len(txt)
+						} else if adv > skipChars {
+							skipChars = adv
+						}
+					}
+					if skipChars == 0 && !isIOCDelimiter(p2) {
+						for skipChars < len(txt) && !isIOCDelimiter(txt[skipChars]) {
+							skipChars++
+						}
+					}
 				}
-				if !extractFromText(sb.String(), base+int64(uStart), 2, "UTF-16LE", emit) {
-					return
+				if uStart+skipChars*2 < acceptBefore && len(txt)-skipChars >= 6 {
+					if !extractFromText(txt[skipChars:], base+int64(uStart)+int64(skipChars*2), 2, "UTF-16LE", emit) {
+						return
+					}
 				}
 			}
 		} else {
@@ -291,20 +371,38 @@ func scanChunkStrings(chunk []byte, base int64, acceptBefore int, prevTail []byt
 				i += 2
 			}
 			if uStart < acceptBefore && sb.Len() >= 6 {
-				if p1, ok1 := byteBefore(uStart); ok1 && isPrintable(p1) {
-					continue
-				}
 				p2, ok2 := byteBefore(uStart - 1)
 				p1, ok1 := byteBefore(uStart)
-				if ok1 && ok2 && p2 == 0 && isPrintable(p1) {
+				isBoundaryCont := uStart <= 1 && ok1 && ok2 && p2 == 0 && isPrintable(p1)
+				if !isBoundaryCont && ok1 && isPrintable(p1) {
 					continue
 				}
 				// Skip odd-offset UTF-16BE shadow of an even-aligned UTF-16LE string
 				if (base+int64(uStart))%2 != 0 && i < n && chunk[i] == 0 {
 					continue
 				}
-				if !extractFromText(sb.String(), base+int64(uStart), 2, "UTF-16BE", emit) {
-					return
+
+				txt := sb.String()
+				skipChars := 0
+				if isBoundaryCont {
+					if maxEmittedEnd[2] > base+int64(uStart) {
+						adv := int((maxEmittedEnd[2] - (base + int64(uStart)) + 1) / 2)
+						if adv > len(txt) {
+							skipChars = len(txt)
+						} else if adv > skipChars {
+							skipChars = adv
+						}
+					}
+					if skipChars == 0 && !isIOCDelimiter(p1) {
+						for skipChars < len(txt) && !isIOCDelimiter(txt[skipChars]) {
+							skipChars++
+						}
+					}
+				}
+				if uStart+skipChars*2 < acceptBefore && len(txt)-skipChars >= 6 {
+					if !extractFromText(txt[skipChars:], base+int64(uStart)+int64(skipChars*2), 2, "UTF-16BE", emit) {
+						return
+					}
 				}
 			}
 		} else {
@@ -342,8 +440,13 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 		})
 	}
 
-	// 1. Crypto / Auth material (PEM headers, SSH public keys, AWS Access Key IDs)
-	if idx := strings.Index(s, "-----BEGIN "); idx >= 0 {
+	// 1. Crypto / Auth material (PEM headers, SSH public keys, AWS Access Key IDs — multi-match loops)
+	for pemFrom := 0; pemFrom < len(s); {
+		j := strings.Index(s[pemFrom:], "-----BEGIN ")
+		if j < 0 {
+			break
+		}
+		idx := pemFrom + j
 		rest := s[idx+11:]
 		if end := strings.Index(rest, "-----"); end > 0 && end <= 48 {
 			label := rest[:end]
@@ -351,10 +454,18 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 			if !record(CatCrypto, s[idx:fullEnd], "PEM Header ("+label+")", idx, fullEnd) {
 				return false
 			}
+			pemFrom = fullEnd
+		} else {
+			pemFrom = idx + 11
 		}
 	}
 	for _, sshPre := range []string{"ssh-rsa AAAA", "ssh-ed25519 AAAA", "ecdsa-sha2-nistp256 AAAA", "ecdsa-sha2-nistp384 AAAA", "ecdsa-sha2-nistp521 AAAA"} {
-		if idx := strings.Index(s, sshPre); idx >= 0 {
+		for sshFrom := 0; sshFrom < len(s); {
+			j := strings.Index(s[sshFrom:], sshPre)
+			if j < 0 {
+				break
+			}
+			idx := sshFrom + j
 			end := idx + len(sshPre)
 			for end < len(s) && isURLTokenChar(s[end]) {
 				end++
@@ -363,6 +474,10 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 				if !record(CatCrypto, s[idx:end], "OpenSSH Public Key", idx, end) {
 					return false
 				}
+			}
+			sshFrom = end
+			if sshFrom <= idx {
+				sshFrom = idx + len(sshPre)
 			}
 		}
 	}
@@ -387,33 +502,41 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 		}
 	}
 
-	// 2. URLs (http://, https://, ftp://, ws://, wss://)
+	// 2. URLs (http://, https://, ftp://, ws://, wss://) with cached per-scheme nextIdx (O(N))
 	lower := strings.ToLower(s)
+	urlSchemes := [5]string{"https://", "http://", "ftp://", "wss://", "ws://"}
+	var nextSchemeIdx [5]int
+	for k, sc := range urlSchemes {
+		nextSchemeIdx[k] = strings.Index(lower, sc)
+	}
 	for pos := 0; pos < len(s); {
 		bestIdx := -1
-		bestScheme := ""
-		for _, sc := range []string{"https://", "http://", "ftp://", "wss://", "ws://"} {
-			if j := strings.Index(lower[pos:], sc); j >= 0 {
-				cand := pos + j
-				if bestIdx < 0 || cand < bestIdx {
-					bestIdx = cand
-					bestScheme = sc
+		bestK := -1
+		for k, sc := range urlSchemes {
+			idx := nextSchemeIdx[k]
+			if idx >= 0 && idx < pos {
+				if j := strings.Index(lower[pos:], sc); j >= 0 {
+					idx = pos + j
+				} else {
+					idx = -1
 				}
+				nextSchemeIdx[k] = idx
+			}
+			if idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+				bestIdx = idx
+				bestK = k
 			}
 		}
 		if bestIdx < 0 {
 			break
 		}
+		bestScheme := urlSchemes[bestK]
 		end := bestIdx + len(bestScheme)
 		for end < len(s) && isURLChar(s[end]) {
 			end++
 		}
 		end = trimTrailingPunct(s, bestIdx+len(bestScheme), end)
-		hostPart := s[bestIdx+len(bestScheme) : end]
-		if slash := strings.IndexByte(hostPart, '/'); slash >= 0 {
-			hostPart = hostPart[:slash]
-		}
-		if len(hostPart) >= 3 && (strings.ContainsRune(hostPart, '.') || strings.HasPrefix(strings.ToLower(hostPart), "localhost")) {
+		if isValidURLHost(s[bestIdx+len(bestScheme) : end]) {
 			if !record(CatURL, s[bestIdx:end], strings.ToUpper(strings.TrimSuffix(bestScheme, "://")), bestIdx, end) {
 				return false
 			}
@@ -464,17 +587,15 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 		}
 	}
 
-	// 4. PDB Paths & Windows / UNC / Unix File Paths
+	// 4. PDB Paths & Windows / UNC / Unix File Paths (length-capped & space/extension boundary aware)
+	const maxWinPathLen = 320
 	// 4a. Windows Drive Paths: [A-Za-z]:\...
 	for i := 0; i+4 <= len(s); i++ {
 		if ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) && s[i+1] == ':' && s[i+2] == '\\' {
 			if i > 0 && (isAlphaNum(s[i-1]) || s[i-1] == '_' || s[i-1] == '/') {
 				continue
 			}
-			end := i + 3
-			for end < len(s) && isWinPathChar(s[end]) {
-				end++
-			}
+			end := scanWinPathEnd(s, i+3, maxWinPathLen-3)
 			end = trimTrailingSpaceOrPunct(s, i+3, end)
 			if end-i >= 6 && !overlapsAny(claimed, i, end) {
 				val := s[i:end]
@@ -487,6 +608,8 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 						return false
 					}
 				}
+			}
+			if end > i+2 {
 				i = end - 1
 			}
 		}
@@ -494,10 +617,7 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 	// 4b. UNC Paths: \\server\share...
 	for i := 0; i+5 <= len(s); i++ {
 		if s[i] == '\\' && s[i+1] == '\\' && (i == 0 || s[i-1] != '\\') && isHostStart(s[i+2]) {
-			end := i + 2
-			for end < len(s) && isWinPathChar(s[end]) {
-				end++
-			}
+			end := scanWinPathEnd(s, i+2, maxWinPathLen-2)
 			end = trimTrailingSpaceOrPunct(s, i+2, end)
 			val := s[i:end]
 			if strings.Count(val[2:], `\`) >= 1 && len(val) >= 6 && !overlapsAny(claimed, i, end) {
@@ -510,6 +630,8 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 				if !record(cat, val, det, i, end) {
 					return false
 				}
+			}
+			if end > i+2 {
 				i = end - 1
 			}
 		}
@@ -540,9 +662,18 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 			searchFrom = end
 		}
 	}
-	// 4d. Standalone relative *.pdb names not already captured
-	if pdbIdx := strings.Index(lower, ".pdb"); pdbIdx > 2 {
+	// 4d. Standalone relative *.pdb names not already captured (multi-match loop)
+	for pdbFrom := 0; pdbFrom < len(s); {
+		j := strings.Index(lower[pdbFrom:], ".pdb")
+		if j < 0 {
+			break
+		}
+		pdbIdx := pdbFrom + j
 		end := pdbIdx + 4
+		pdbFrom = end
+		if pdbIdx <= 1 {
+			continue
+		}
 		if end == len(s) || !isAlphaNum(s[end]) {
 			st := pdbIdx - 1
 			for st >= 0 && (isAlphaNum(s[st]) || s[st] == '_' || s[st] == '-' || s[st] == '.' || s[st] == '/' || s[st] == '\\') {
@@ -612,15 +743,19 @@ func extractFromText(s string, strBase int64, stride int, enc string, emit func(
 		if !isHostStart(s[i]) {
 			continue
 		}
-		if i > 0 && (isDomainChar(s[i-1]) || s[i-1] == '@' || s[i-1] == '/' || s[i-1] == '\\') {
+		if i > 0 && (isDomainChar(s[i-1]) || s[i-1] == '_' || s[i-1] == '@' || s[i-1] == '/' || s[i-1] == '\\') {
 			continue
 		}
 		end := i
 		for end < len(s) && isDomainChar(s[end]) {
 			end++
 		}
+		rawEnd := end
 		for end > i && (s[end-1] == '.' || s[end-1] == '-') {
 			end--
+		}
+		if rawEnd < len(s) && s[rawEnd] == '_' {
+			continue
 		}
 		cand := s[i:end]
 		if len(cand) >= 5 && isValidDomainCandidate(cand) && !overlapsAny(claimed, i, end) {
@@ -708,21 +843,136 @@ func isValidDomainCandidate(d string) bool {
 		if len(p) == 0 || len(p) > 63 || p[0] == '-' || p[len(p)-1] == '-' {
 			return false
 		}
-		allDigits := true
 		for i := 0; i < len(p); i++ {
 			c := p[i]
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
 				return false
 			}
-			if c < '0' || c > '9' {
-				allDigits = false
-			}
-		}
-		if allDigits && len(parts) == 4 {
-			return false
 		}
 	}
 	return len(parts[len(parts)-2]) >= 2
+}
+
+func isValidURLHost(rest string) bool {
+	if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+		rest = rest[:cut]
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	if rest == "" {
+		return false
+	}
+	// Bracketed IPv6 literal (e.g., [::1]:8080)
+	if strings.HasPrefix(rest, "[") {
+		rb := strings.IndexByte(rest, ']')
+		if rb < 3 {
+			return false
+		}
+		inner := rest[1:rb]
+		return strings.ContainsRune(inner, ':')
+	}
+	// Strip optional :port
+	if colon := strings.LastIndexByte(rest, ':'); colon >= 0 {
+		port := rest[colon+1:]
+		if len(port) == 0 || len(port) > 5 {
+			return false
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return false
+			}
+		}
+		rest = rest[:colon]
+	}
+	if len(rest) < 3 {
+		return false
+	}
+	if strings.EqualFold(rest, "localhost") {
+		return true
+	}
+	if !strings.ContainsRune(rest, '.') || rest[0] == '.' || rest[len(rest)-1] == '.' || strings.Contains(rest, "..") {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !(isAlphaNum(c) || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasFileExtensionBefore(s string, minStart, end int) bool {
+	// Checks whether s[minStart:end] ends with ".<1..5 alnum with >=1 letter>" (e.g. ".exe", ".pdb", ".ps1").
+	dot := -1
+	for k := end - 1; k >= minStart && end-1-k <= 6; k-- {
+		if s[k] == '.' {
+			dot = k
+			break
+		}
+		if !isAlphaNum(s[k]) {
+			return false
+		}
+	}
+	if dot <= minStart || s[dot-1] == '\\' || s[dot-1] == ' ' {
+		return false
+	}
+	extLen := end - dot - 1
+	if extLen < 1 || extLen > 5 {
+		return false
+	}
+	hasAlpha := false
+	for k := dot + 1; k < end; k++ {
+		if (s[k] >= 'a' && s[k] <= 'z') || (s[k] >= 'A' && s[k] <= 'Z') {
+			hasAlpha = true
+			break
+		}
+	}
+	return hasAlpha
+}
+
+func scanWinPathEnd(s string, start int, maxLen int) int {
+	limit := start + maxLen
+	if limit > len(s) {
+		limit = len(s)
+	}
+	end := start
+	for end < limit {
+		b := s[end]
+		if !isWinPathChar(b) {
+			break
+		}
+		if b == ' ' {
+			if end+1 < limit && s[end+1] == ' ' {
+				break
+			}
+			if hasFileExtensionBefore(s, start, end) {
+				break
+			}
+			// Allow a single space inside a Windows directory name (e.g. "Program Files (x86)\...")
+			// only if a backslash appears ahead within a short valid path segment.
+			foundSlash := false
+			lookLim := end + 48
+			if lookLim > limit {
+				lookLim = limit
+			}
+			for k := end + 1; k < lookLim; k++ {
+				if s[k] == '\\' {
+					foundSlash = true
+					break
+				}
+				if !isWinPathChar(s[k]) || (s[k] == ' ' && k+1 < lookLim && s[k+1] == ' ') {
+					break
+				}
+			}
+			if !foundSlash {
+				break
+			}
+		}
+		end++
+	}
+	return end
 }
 
 func isAlphaNum(b byte) bool {
@@ -742,7 +992,7 @@ func isEmailUserChar(b byte) bool {
 }
 
 func isURLChar(b byte) bool {
-	return b > 32 && b < 127 && b != '"' && b != '\'' && b != '<' && b != '>' && b != '`' && b != ')' && b != ']' && b != '}'
+	return b > 32 && b < 127 && b != '"' && b != '\'' && b != '<' && b != '>' && b != '`' && b != ')' && b != ']' && b != '}' && b != '\\'
 }
 
 func isURLTokenChar(b byte) bool {
@@ -758,7 +1008,7 @@ func isWinPathChar(b byte) bool {
 		return false
 	}
 	switch b {
-	case '"', '<', '>', '|', '*', '?', ';', ',', '/', '%', '$', '`':
+	case '"', '\'', '<', '>', '|', '*', '?', ';', ',', '/', '%', '$', '`', ':', '@', '=', '{', '}', '[', ']':
 		return false
 	}
 	return true

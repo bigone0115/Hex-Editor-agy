@@ -117,7 +117,8 @@ func inspectZIP(r io.ReaderAt, size int64, opts InspectOptions) Report {
 		nameCounts[ce.normName]++
 	}
 
-	// 2. Inspect each CD entry against its Local File Header, Data Descriptor, and streaming payload CRC-32
+		// 2. Inspect each CD entry against its Local File Header, Data Descriptor, and streaming payload CRC-32
+	streamBuf := make([]byte, streamBufSize)
 	for idx, ce := range cdEntries {
 		entryFmt := "ZIP"
 		if eocd.isZIP64 || ce.isZIP64Extra {
@@ -230,22 +231,50 @@ func inspectZIP(r io.ReaderAt, size int64, opts InspectOptions) Report {
 		lhExtraZIP64 := false
 		lhComp := lhComp32
 		lhUncomp := lhUncomp32
-		if lhExtraLen > 0 && (lhComp32 == 0xFFFFFFFF || lhUncomp32 == 0xFFFFFFFF) {
+		if lhComp32 == 0xFFFFFFFF || lhUncomp32 == 0xFFFFFFFF {
+			if lhExtraLen == 0 {
+				entry.Status = StatusError
+				entry.CanRepair = false
+				entry.Reason = "LFH ZIP64 센티널(0xFFFFFFFF)이 설정되어 있으나 확장 필드가 누락되었습니다"
+				rep.Entries = append(rep.Entries, entry)
+				continue
+			}
 			extraBuf := make([]byte, lhExtraLen)
-			if err := readFullAt(r, extraBuf, int64(ce.lhOffset+30+lhNameLen)); err == nil {
-				if u, c, _, ok := parseZIP64Extra(extraBuf, lhUncomp32 == 0xFFFFFFFF, lhComp32 == 0xFFFFFFFF, false); ok {
-					lhExtraZIP64 = true
-					if lhUncomp32 == 0xFFFFFFFF {
-						lhUncomp = u
-					}
-					if lhComp32 == 0xFFFFFFFF {
-						lhComp = c
-					}
-				}
+			if err := readFullAt(r, extraBuf, int64(ce.lhOffset+30+lhNameLen)); err != nil {
+				entry.Status = StatusError
+				entry.CanRepair = false
+				entry.Reason = "LFH ZIP64 확장 필드 읽기 실패: " + err.Error()
+				rep.Entries = append(rep.Entries, entry)
+				continue
+			}
+			// Per APPNOTE 4.5.3, LFH ZIP64 extra field MUST include both original & compressed sizes.
+			u, c, ok := parseZIP64LFHExtra(extraBuf, lhUncomp32 == 0xFFFFFFFF, lhComp32 == 0xFFFFFFFF)
+			if !ok {
+				entry.Status = StatusError
+				entry.CanRepair = false
+				entry.Reason = "LFH ZIP64 Extra Field(0x0001) 스펙 불일치로 복구를 차단합니다"
+				rep.Entries = append(rep.Entries, entry)
+				continue
+			}
+			lhExtraZIP64 = true
+			if lhUncomp32 == 0xFFFFFFFF {
+				lhUncomp = u
+			}
+			if lhComp32 == 0xFFFFFFFF {
+				lhComp = c
 			}
 		}
 
-		hasDD := (ce.flags&0x0008) != 0 || (lhFlags&0x0008) != 0
+		cdHasDD := (ce.flags & 0x0008) != 0
+		lhHasDD := (lhFlags & 0x0008) != 0
+		if cdHasDD != lhHasDD {
+			entry.Status = StatusError
+			entry.CanRepair = false
+			entry.Reason = "LFH와 CD의 Data Descriptor 플래그(Bit 3)가 불일치하여 복구를 차단합니다"
+			rep.Entries = append(rep.Entries, entry)
+			continue
+		}
+		hasDD := cdHasDD
 		if !hasDD && (lhComp != ce.compSize || lhUncomp != ce.uncompSize) {
 			entry.Status = StatusError
 			entry.CanRepair = false
@@ -280,7 +309,7 @@ func inspectZIP(r io.ReaderAt, size int64, opts InspectOptions) Report {
 		}
 
 		// Streaming CRC-32 calculation over uncompressed payload with configured zip-bomb guards
-		calcCRC, calcErr, unsupported := computeZIPEntryCRCStreaming(r, int64(dataOff), ce.compSize, ce.uncompSize, ce.method, opts)
+		calcCRC, calcErr, unsupported := computeZIPEntryCRCStreaming(r, int64(dataOff), ce.compSize, ce.uncompSize, ce.method, opts, streamBuf)
 		if calcErr != nil {
 			if unsupported {
 				entry.Status = StatusUnsupported
@@ -534,14 +563,18 @@ func parseZIPCentralDirectory(r io.ReaderAt, size int64, eocd zipEOCDInfo) ([]zi
 		needU := uncomp32 == 0xFFFFFFFF
 		needC := comp32 == 0xFFFFFFFF
 		needL := lhOff32 == 0xFFFFFFFF
-		if needU || needC || needL {
+		needD := diskStart == 0xFFFF
+		if needU || needC || needL || needD {
 			extraBuf := make([]byte, extraLen)
 			if err := readFullAt(r, extraBuf, int64(pos+46+nameLen)); err != nil {
 				return nil, err
 			}
-			u, c, l, ok := parseZIP64Extra(extraBuf, needU, needC, needL)
+			u, c, l, d64, ok := parseZIP64Extra(extraBuf, needU, needC, needL, needD)
 			if !ok {
 				return nil, fmt.Errorf("엔트리 '%s'의 ZIP64 Extra Field(0x0001)를 해석할 수 없습니다", nameStr)
+			}
+			if needD && d64 != 0 {
+				return nil, fmt.Errorf("분할/멀티디스크 ZIP64 엔트리(disk=%d)는 복구를 차단합니다", d64)
 			}
 			isZ64Extra = true
 			if needU {
@@ -572,7 +605,7 @@ func parseZIPCentralDirectory(r io.ReaderAt, size int64, eocd zipEOCDInfo) ([]zi
 	return entries, nil
 }
 
-func parseZIP64Extra(extra []byte, needUncomp, needComp, needLHOff bool) (uint64, uint64, uint64, bool) {
+func parseZIP64Extra(extra []byte, needUncomp, needComp, needLHOff, needDisk bool) (uint64, uint64, uint64, uint32, bool) {
 	pos := 0
 	for pos+4 <= len(extra) {
 		hdrID := binary.LittleEndian.Uint16(extra[pos : pos+2])
@@ -585,32 +618,73 @@ func parseZIP64Extra(extra []byte, needUncomp, needComp, needLHOff bool) (uint64
 			sub := extra[pos : pos+dataLen]
 			off := 0
 			var u, c, l uint64
+			var d uint32
 			if needUncomp {
 				if off+8 > len(sub) {
-					return 0, 0, 0, false
+					return 0, 0, 0, 0, false
 				}
 				u = binary.LittleEndian.Uint64(sub[off : off+8])
 				off += 8
 			}
 			if needComp {
 				if off+8 > len(sub) {
-					return 0, 0, 0, false
+					return 0, 0, 0, 0, false
 				}
 				c = binary.LittleEndian.Uint64(sub[off : off+8])
 				off += 8
 			}
 			if needLHOff {
 				if off+8 > len(sub) {
-					return 0, 0, 0, false
+					return 0, 0, 0, 0, false
 				}
 				l = binary.LittleEndian.Uint64(sub[off : off+8])
 				off += 8
 			}
-			return u, c, l, true
+			if needDisk {
+				if off+4 > len(sub) {
+					return 0, 0, 0, 0, false
+				}
+				d = binary.LittleEndian.Uint32(sub[off : off+4])
+				off += 4
+			}
+			return u, c, l, d, true
 		}
 		pos += dataLen
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, 0, false
+}
+
+// parseZIP64LFHExtra parses LFH ZIP64 extra field (0x0001) per APPNOTE 4.5.3:
+// LFH ZIP64 MUST store both Original Size (8B) and Compressed Size (8B) when present.
+func parseZIP64LFHExtra(extra []byte, needUncomp, needComp bool) (uint64, uint64, bool) {
+	pos := 0
+	for pos+4 <= len(extra) {
+		hdrID := binary.LittleEndian.Uint16(extra[pos : pos+2])
+		dataLen := int(binary.LittleEndian.Uint16(extra[pos+2 : pos+4]))
+		pos += 4
+		if pos+dataLen > len(extra) {
+			break
+		}
+		if hdrID == 0x0001 {
+			sub := extra[pos : pos+dataLen]
+			if len(sub) >= 16 {
+				u := binary.LittleEndian.Uint64(sub[0:8])
+				c := binary.LittleEndian.Uint64(sub[8:16])
+				return u, c, true
+			}
+			// Non-standard single-field fallback only if exactly one sentinel was set
+			if len(sub) == 8 && needUncomp != needComp {
+				v := binary.LittleEndian.Uint64(sub[0:8])
+				if needUncomp {
+					return v, 0, true
+				}
+				return 0, v, true
+			}
+			return 0, 0, false
+		}
+		pos += dataLen
+	}
+	return 0, 0, false
 }
 
 func detectZIPDataDescriptor(r io.ReaderAt, size, ddOff int64, compSize, uncompSize uint64, preferZIP64 bool) zipDDInfo {
@@ -626,73 +700,79 @@ func detectZIPDataDescriptor(r io.ReaderAt, size, ddOff int64, compSize, uncompS
 		return zipDDInfo{}
 	}
 
-	hasSig := avail >= 4 && bytes.Equal(peek[0:4], []byte{'P', 'K', 0x07, 0x08})
-	check64 := func(base int) (zipDDInfo, bool) {
-		if int64(base+20) > avail {
+	tryAt := func(base int, signed bool) (zipDDInfo, bool) {
+		check64 := func() (zipDDInfo, bool) {
+			if int64(base+20) > avail {
+				return zipDDInfo{}, false
+			}
+			cVal := binary.LittleEndian.Uint32(peek[base : base+4])
+			cs := binary.LittleEndian.Uint64(peek[base+4 : base+12])
+			us := binary.LittleEndian.Uint64(peek[base+12 : base+20])
+			if cs == compSize && us == uncompSize {
+				return zipDDInfo{
+					found:      true,
+					hasSig:     signed,
+					isZIP64:    true,
+					ddOff:      ddOff,
+					crcOff:     ddOff + int64(base),
+					crc32:      cVal,
+					compSize:   cs,
+					uncompSize: us,
+				}, true
+			}
 			return zipDDInfo{}, false
 		}
-		cVal := binary.LittleEndian.Uint32(peek[base : base+4])
-		cs := binary.LittleEndian.Uint64(peek[base+4 : base+12])
-		us := binary.LittleEndian.Uint64(peek[base+12 : base+20])
-		if cs == compSize && us == uncompSize {
-			return zipDDInfo{
-				found:      true,
-				hasSig:     hasSig,
-				isZIP64:    true,
-				ddOff:      ddOff,
-				crcOff:     ddOff + int64(base),
-				crc32:      cVal,
-				compSize:   cs,
-				uncompSize: us,
-			}, true
-		}
-		return zipDDInfo{}, false
-	}
-	check32 := func(base int) (zipDDInfo, bool) {
-		if int64(base+12) > avail {
+		check32 := func() (zipDDInfo, bool) {
+			if int64(base+12) > avail {
+				return zipDDInfo{}, false
+			}
+			cVal := binary.LittleEndian.Uint32(peek[base : base+4])
+			cs := uint64(binary.LittleEndian.Uint32(peek[base+4 : base+8]))
+			us := uint64(binary.LittleEndian.Uint32(peek[base+8 : base+12]))
+			if cs == compSize && us == uncompSize {
+				return zipDDInfo{
+					found:      true,
+					hasSig:     signed,
+					isZIP64:    false,
+					ddOff:      ddOff,
+					crcOff:     ddOff + int64(base),
+					crc32:      cVal,
+					compSize:   cs,
+					uncompSize: us,
+				}, true
+			}
 			return zipDDInfo{}, false
 		}
-		cVal := binary.LittleEndian.Uint32(peek[base : base+4])
-		cs := uint64(binary.LittleEndian.Uint32(peek[base+4 : base+8]))
-		us := uint64(binary.LittleEndian.Uint32(peek[base+8 : base+12]))
-		if cs == compSize && us == uncompSize {
-			return zipDDInfo{
-				found:      true,
-				hasSig:     hasSig,
-				isZIP64:    false,
-				ddOff:      ddOff,
-				crcOff:     ddOff + int64(base),
-				crc32:      cVal,
-				compSize:   cs,
-				uncompSize: us,
-			}, true
+		if preferZIP64 {
+			if info, ok := check64(); ok {
+				return info, true
+			}
+			return check32()
 		}
-		return zipDDInfo{}, false
+		if info, ok := check32(); ok {
+			return info, true
+		}
+		return check64()
 	}
 
-	base := 0
+	hasSig := avail >= 4 && bytes.Equal(peek[0:4], []byte{'P', 'K', 0x07, 0x08})
 	if hasSig {
-		base = 4
+		if info, ok := tryAt(4, true); ok {
+			return info
+		}
+		// Fallback: an unsigned Data Descriptor whose CRC-32 happens to equal 0x08074B50 ("PK\x07\x08")
+		if info, ok := tryAt(0, false); ok {
+			return info
+		}
+		return zipDDInfo{}
 	}
-	if preferZIP64 {
-		if info, ok := check64(base); ok {
-			return info
-		}
-		if info, ok := check32(base); ok {
-			return info
-		}
-	} else {
-		if info, ok := check32(base); ok {
-			return info
-		}
-		if info, ok := check64(base); ok {
-			return info
-		}
+	if info, ok := tryAt(0, false); ok {
+		return info
 	}
 	return zipDDInfo{}
 }
 
-func computeZIPEntryCRCStreaming(r io.ReaderAt, dataOff int64, compSize, uncompSize uint64, method uint16, opts InspectOptions) (uint32, error, bool) {
+func computeZIPEntryCRCStreaming(r io.ReaderAt, dataOff int64, compSize, uncompSize uint64, method uint16, opts InspectOptions, streamBuf []byte) (uint32, error, bool) {
 	maxBytes := opts.ZIPMaxDecompBytes
 	maxMiB := maxBytes / (1024 * 1024)
 	maxRatio := uint64(opts.ZIPMaxCompRatio)
@@ -703,7 +783,7 @@ func computeZIPEntryCRCStreaming(r io.ReaderAt, dataOff int64, compSize, uncompS
 			return 0, fmt.Errorf("Store 엔트리 압축 크기(%d)와 비압축 크기(%d)가 불일치합니다", compSize, uncompSize), false
 		}
 		h := crc32.NewIEEE()
-		if err := streamRangeIntoHash(r, h, dataOff, int64(compSize), false, 0, 0); err != nil {
+		if err := streamRangeIntoHashWithBuf(r, h, dataOff, int64(compSize), false, 0, 0, streamBuf); err != nil {
 			return 0, fmt.Errorf("Store 데이터 CRC 스트리밍 계산 실패: %w", err), false
 		}
 		return h.Sum32(), nil, false
@@ -716,10 +796,23 @@ func computeZIPEntryCRCStreaming(r io.ReaderAt, dataOff int64, compSize, uncompS
 		if compSize > 0 && uncompSize >= 4096 && uncompSize/compSize > maxRatio {
 			return 0, fmt.Errorf("압축 해제 중단: 압축비 %d:1 초과 (감지 %d:1)", maxRatio, uncompSize/compSize), true
 		}
+		// Pre-clamp io.LimitReader dynamically using maxRatio so a forged small uncompSize header
+		// cannot force full maxBytes (up to 512 MiB) decompression before ratio enforcement triggers.
+		readCap := maxBytes
+		if compSize > 0 && maxRatio > 0 && compSize <= uint64(maxBytes)/maxRatio {
+			ratioBound := int64(compSize * maxRatio)
+			if ratioBound < 4096 {
+				ratioBound = 4096
+			}
+			if ratioBound < readCap {
+				readCap = ratioBound
+			}
+		}
+
 		sr := io.NewSectionReader(r, dataOff, int64(compSize))
 		fr := flate.NewReader(sr)
 		h := crc32.NewIEEE()
-		written, derr := io.Copy(h, io.LimitReader(fr, maxBytes+1))
+		written, derr := io.CopyBuffer(h, io.LimitReader(fr, readCap+1), streamBuf)
 		cerr := fr.Close()
 		if written > maxBytes {
 			return 0, fmt.Errorf("압축 해제 중단: 최대 출력 크기 %d MiB 초과", maxMiB), true
@@ -728,10 +821,10 @@ func computeZIPEntryCRCStreaming(r io.ReaderAt, dataOff int64, compSize, uncompS
 			return 0, fmt.Errorf("압축 해제 중단: 압축비 %d:1 초과 (실제 %d:1)", maxRatio, uint64(written)/compSize), true
 		}
 		if derr != nil || cerr != nil {
-			return 0, fmt.Errorf("Deflate 스트림 해제 실패 — 원본 데이터 불확실로 복구를 차단합니다"), true
+			return 0, fmt.Errorf("Deflate 스트림 해제 실패 — 손상된 압축 스트림으로 복구를 차단합니다"), false
 		}
 		if uint64(written) != uncompSize {
-			return 0, fmt.Errorf("Deflate 해제 크기(%d B)가 헤더(%d B)와 불일치하여 복구를 차단합니다", written, uncompSize), true
+			return 0, fmt.Errorf("Deflate 해제 크기(%d B)가 헤더(%d B)와 불일치하여 복구를 차단합니다", written, uncompSize), false
 		}
 		return h.Sum32(), nil, false
 
@@ -742,8 +835,17 @@ func computeZIPEntryCRCStreaming(r io.ReaderAt, dataOff int64, compSize, uncompS
 
 func normalizeZIPPath(p string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	for strings.HasPrefix(s, "./") {
-		s = s[2:]
+	for {
+		if strings.HasPrefix(s, "./") {
+			s = s[2:]
+		} else if strings.HasPrefix(s, "/") {
+			s = s[1:]
+		} else {
+			break
+		}
 	}
-	return strings.TrimPrefix(s, "/")
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	return s
 }

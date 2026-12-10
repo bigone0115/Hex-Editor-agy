@@ -29,13 +29,64 @@ type ForensicReportInput struct {
 	HexPreviewDump   string
 }
 
-func sanitizeMDCell(s string) string {
+// SanitizeMDCell escapes control characters, backticks, and pipes (including preceding odd
+// backslash runs) so untrusted strings cannot break GFM/Notion Markdown table layouts.
+func SanitizeMDCell(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "`", "'")
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return s
+	var sb strings.Builder
+	sb.Grow(len(s))
+	backslashes := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7F {
+			backslashes = 0
+			sb.WriteByte(' ')
+			continue
+		}
+		if r == '`' {
+			backslashes = 0
+			sb.WriteByte('\'')
+			continue
+		}
+		if r == '|' {
+			// Ensure an odd number of backslashes precedes '|' so Markdown treats '|' as literal.
+			if backslashes%2 == 1 {
+				sb.WriteByte('\\')
+			}
+			sb.WriteString(`\|`)
+			backslashes = 0
+			continue
+		}
+		if r == '\\' {
+			backslashes++
+		} else {
+			backslashes = 0
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+func sanitizeMDCell(s string) string {
+	return SanitizeMDCell(s)
+}
+
+func safeCodeFence(body string) string {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(body); i++ {
+		if body[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
 }
 
 // ToNotionMarkdownReport generates a structured Markdown forensic analysis document ready for Notion.
@@ -44,7 +95,7 @@ func ToNotionMarkdownReport(in ForensicReportInput) string {
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	sb.WriteString(fmt.Sprintf("# 🔬 AGY-HEX 바이너리 포렌식 분석 리포트: `%s`\n\n", sanitizeMDCell(in.FileName)))
-	sb.WriteString(fmt.Sprintf("> **생성 일시**: `%s`  |  **분석 엔진**: `AGY-HEX v3.6.0 (Go Native Workstation)`\n\n", now))
+	sb.WriteString(fmt.Sprintf("> **생성 일시**: `%s`  |  **분석 엔진**: `AGY-HEX v4.2.0 (Go Native Workstation)`\n\n", now))
 
 	sb.WriteString("## 1. 파일 개요 및 통계 (Telemetry Summary)\n\n")
 	sb.WriteString("| 항목 | 분석 결과 |\n")
@@ -161,10 +212,11 @@ func ToNotionMarkdownReport(in ForensicReportInput) string {
 	}
 
 	if in.HexPreviewDump != "" {
+		fence := safeCodeFence(in.HexPreviewDump)
 		sb.WriteString("## 5. 선택 영역 / 헤더 Hex Dump 스냅샷\n\n")
-		sb.WriteString("```text\n")
+		sb.WriteString(fence + "text\n")
 		sb.WriteString(in.HexPreviewDump + "\n")
-		sb.WriteString("```\n")
+		sb.WriteString(fence + "\n")
 	}
 
 	return sb.String()

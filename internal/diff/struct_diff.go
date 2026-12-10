@@ -2,6 +2,7 @@ package diff
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,13 +32,14 @@ const (
 // StructNode is the lightweight common structure node shared across format adapters.
 // It keeps interpreted value + raw byte range + compact CRC32 hash (never storing full raw payloads).
 type StructNode struct {
-	Path     string // Stable logical path, e.g. "PE.OptionalHeader.CheckSum", "PNG.IHDR.Width"
-	Key      string // Stable matching identity key for comparing across reorder/insert/delete
-	TypeName string
-	Value    string
-	Offset   int64
-	Length   int64
-	RawHash  uint32 // Lightweight CRC32 of raw bytes for exact content comparison without copying payload
+	Path      string   // Stable logical path, e.g. "PE.OptionalHeader.CheckSum", "PNG.IHDR.Width"
+	Key       string   // Stable matching identity key for comparing across reorder/insert/delete
+	TypeName  string
+	Value     string
+	Offset    int64
+	Length    int64
+	RawHash   uint32   // Lightweight CRC32 of raw bytes
+	RawSHA256 [32]byte // Collision-resistant SHA-256 digest of raw bytes
 }
 
 // StructDiffEntry represents one semantic difference between left and right binary structures.
@@ -187,20 +189,38 @@ func FindPathAtOffset(nodes []StructNode, offset int64) string {
 	return bestPath
 }
 
+func disambiguateNodeKeys(nodes []StructNode) []string {
+	keys := make([]string, len(nodes))
+	seen := make(map[string]int, len(nodes))
+	for i, n := range nodes {
+		c := seen[n.Key]
+		seen[n.Key] = c + 1
+		if c == 0 {
+			keys[i] = n.Key
+		} else {
+			keys[i] = fmt.Sprintf("%s\x00dup#%d", n.Key, c)
+		}
+	}
+	return keys
+}
+
 func diffNodeLists(left, right []StructNode) []StructDiffEntry {
+	leftKeys := disambiguateNodeKeys(left)
+	rightKeys := disambiguateNodeKeys(right)
+
 	rightByKey := make(map[string]StructNode, len(right))
-	for _, rn := range right {
-		rightByKey[rn.Key] = rn
+	for i, rn := range right {
+		rightByKey[rightKeys[i]] = rn
 	}
 	leftByKey := make(map[string]StructNode, len(left))
-	for _, ln := range left {
-		leftByKey[ln.Key] = ln
+	for i, ln := range left {
+		leftByKey[leftKeys[i]] = ln
 	}
 
 	entries := make([]StructDiffEntry, 0, 16)
 
-	for _, ln := range left {
-		rn, exists := rightByKey[ln.Key]
+	for i, ln := range left {
+		rn, exists := rightByKey[leftKeys[i]]
 		if !exists {
 			entries = append(entries, StructDiffEntry{
 				Path:        ln.Path,
@@ -219,7 +239,7 @@ func diffNodeLists(left, right []StructNode) []StructDiffEntry {
 		// Same logical structure node exists in both files
 		valDiff := ln.Value != rn.Value
 		sizeDiff := ln.Length != rn.Length
-		hashDiff := ln.RawHash != rn.RawHash
+		hashDiff := ln.RawHash != rn.RawHash || ln.RawSHA256 != rn.RawSHA256
 		moved := ln.Offset != rn.Offset
 
 		switch {
@@ -266,8 +286,8 @@ func diffNodeLists(left, right []StructNode) []StructDiffEntry {
 		}
 	}
 
-	for _, rn := range right {
-		if _, exists := leftByKey[rn.Key]; !exists {
+	for i, rn := range right {
+		if _, exists := leftByKey[rightKeys[i]]; !exists {
 			entries = append(entries, StructDiffEntry{
 				Path:        rn.Path,
 				Kind:        ChangeAdded,
@@ -323,13 +343,14 @@ func (peAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []strin
 
 	addNode := func(path, key, typ, val string, off, length int64, raw []byte) {
 		nodes = append(nodes, StructNode{
-			Path:     path,
-			Key:      key,
-			TypeName: typ,
-			Value:    val,
-			Offset:   off,
-			Length:   length,
-			RawHash:  crc32.ChecksumIEEE(raw),
+			Path:      path,
+			Key:       key,
+			TypeName:  typ,
+			Value:     val,
+			Offset:    off,
+			Length:    length,
+			RawHash:   crc32.ChecksumIEEE(raw),
+			RawSHA256: sha256.Sum256(raw),
 		})
 	}
 
@@ -418,6 +439,7 @@ func (peAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []strin
 
 	nameSeen := make(map[string]int, secCount)
 	var secBuf [40]byte
+	var streamBuf []byte
 	for i := 0; i < secCount; i++ {
 		so := secTableOff + int64(i)*40
 		if !validSpan(so, 40, size) {
@@ -442,6 +464,7 @@ func (peAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []strin
 			secID = fmt.Sprintf("%s#%d", rawName, occ)
 		}
 		prefix := fmt.Sprintf("PE.Section[%s]", secID)
+		keyPrefix := fmt.Sprintf("PE.Section[%q#%d]", rawName, occ)
 
 		vSize := binary.LittleEndian.Uint32(secBuf[8:12])
 		vAddr := binary.LittleEndian.Uint32(secBuf[12:16])
@@ -449,12 +472,42 @@ func (peAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []strin
 		rawPtr := binary.LittleEndian.Uint32(secBuf[20:24])
 		sChars := binary.LittleEndian.Uint32(secBuf[36:40])
 
-		addNode(prefix+".Header", prefix+".Header", "IMAGE_SECTION_HEADER", fmt.Sprintf("RVA:0x%X Raw:0x%X (%d B)", vAddr, rawPtr, rawSize), so, 40, secBuf[:])
-		addNode(prefix+".VirtualSize", prefix+".VirtualSize", "uint32", fmt.Sprintf("0x%X (%d B)", vSize, vSize), so+8, 4, secBuf[8:12])
-		addNode(prefix+".VirtualAddress", prefix+".VirtualAddress", "uint32", fmt.Sprintf("0x%08X", vAddr), so+12, 4, secBuf[12:16])
-		addNode(prefix+".SizeOfRawData", prefix+".SizeOfRawData", "uint32", fmt.Sprintf("0x%X (%d B)", rawSize, rawSize), so+16, 4, secBuf[16:20])
-		addNode(prefix+".PointerToRawData", prefix+".PointerToRawData", "uint32", fmt.Sprintf("0x%08X", rawPtr), so+20, 4, secBuf[20:24])
-		addNode(prefix+".Characteristics", prefix+".Characteristics", "uint32", fmt.Sprintf("0x%08X", sChars), so+36, 4, secBuf[36:40])
+		addNode(prefix+".Header", keyPrefix+".Header", "IMAGE_SECTION_HEADER", fmt.Sprintf("RVA:0x%X Raw:0x%X (%d B)", vAddr, rawPtr, rawSize), so, 40, secBuf[:])
+		addNode(prefix+".VirtualSize", keyPrefix+".VirtualSize", "uint32", fmt.Sprintf("0x%X (%d B)", vSize, vSize), so+8, 4, secBuf[8:12])
+		addNode(prefix+".VirtualAddress", keyPrefix+".VirtualAddress", "uint32", fmt.Sprintf("0x%08X", vAddr), so+12, 4, secBuf[12:16])
+		addNode(prefix+".SizeOfRawData", keyPrefix+".SizeOfRawData", "uint32", fmt.Sprintf("0x%X (%d B)", rawSize, rawSize), so+16, 4, secBuf[16:20])
+		addNode(prefix+".PointerToRawData", keyPrefix+".PointerToRawData", "uint32", fmt.Sprintf("0x%08X", rawPtr), so+20, 4, secBuf[20:24])
+		addNode(prefix+".Characteristics", keyPrefix+".Characteristics", "uint32", fmt.Sprintf("0x%08X", sChars), so+36, 4, secBuf[36:40])
+
+		// Hash active section payload bytes (bounded by VirtualSize when smaller than SizeOfRawData
+		// so trailing file-alignment padding does not trigger false semantic diffs).
+		if rawSize > 0 && rawPtr > 0 {
+			dataLen := int64(rawSize)
+			if vSize > 0 && int64(vSize) < dataLen {
+				dataLen = int64(vSize)
+			}
+			if validSpan(int64(rawPtr), dataLen, size) {
+				if streamBuf == nil {
+					streamBuf = make([]byte, structStreamBufSize)
+				}
+				dCRC, dSHA, herr := streamHashesWithBuf(r, int64(rawPtr), dataLen, streamBuf)
+				if herr == nil {
+					nodes = append(nodes, StructNode{
+						Path:      prefix + ".Data",
+						Key:       keyPrefix + ".Data",
+						TypeName:  "PE_SectionData",
+						Value:     fmt.Sprintf("%d B (CRC 0x%08X)", dataLen, dCRC),
+						Offset:    int64(rawPtr),
+						Length:    dataLen,
+						RawHash:   dCRC,
+						RawSHA256: dSHA,
+					})
+				} else {
+					partial = true
+					warnings = append(warnings, fmt.Sprintf("PE 섹션 '%s' 본문 해시 실패: %v", secID, herr))
+				}
+			}
+		}
 	}
 
 	return nodes, partial, warnings, nil
@@ -485,6 +538,7 @@ func (pngAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 	off := int64(8)
 	var hdr [8]byte
 	var crcBuf [4]byte
+	streamBuf := make([]byte, structStreamBufSize)
 
 	for idx := 0; off < size && idx < maxStructPNGChunks; idx++ {
 		if size-off < 12 {
@@ -534,8 +588,8 @@ func (pngAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 			}
 		}
 
-		// Compute lightweight streaming CRC32 over chunk data without loading entire chunk into memory
-		dataHash, herr := streamCRC32(r, off+8, cLen)
+		// Compute streaming CRC32 + SHA-256 over chunk data reusing a single 64KB buffer
+		dataHash, dataSHA, herr := streamHashesWithBuf(r, off+8, cLen, streamBuf)
 		if herr != nil {
 			partial = true
 			warnings = append(warnings, fmt.Sprintf("PNG 청크[%d](%s) 데이터 해시 실패: %v", idx, cType, herr))
@@ -545,22 +599,24 @@ func (pngAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 
 		nodes = append(nodes,
 			StructNode{
-				Path:     chunkDisplay + ".Data",
-				Key:      chunkKey + ".Data",
-				TypeName: "PNG_ChunkData",
-				Value:    fmt.Sprintf("%d B (CRC 0x%08X)", cLen, dataHash),
-				Offset:   off + 8,
-				Length:   cLen,
-				RawHash:  dataHash,
+				Path:      chunkDisplay + ".Data",
+				Key:       chunkKey + ".Data",
+				TypeName:  "PNG_ChunkData",
+				Value:     fmt.Sprintf("%d B (CRC 0x%08X)", cLen, dataHash),
+				Offset:    off + 8,
+				Length:    cLen,
+				RawHash:   dataHash,
+				RawSHA256: dataSHA,
 			},
 			StructNode{
-				Path:     chunkDisplay + ".CRC",
-				Key:      chunkKey + ".CRC",
-				TypeName: "uint32_be",
-				Value:    fmt.Sprintf("0x%08X", crcVal),
-				Offset:   off + 8 + cLen,
-				Length:   4,
-				RawHash:  crc32.ChecksumIEEE(crcBuf[:]),
+				Path:      chunkDisplay + ".CRC",
+				Key:       chunkKey + ".CRC",
+				TypeName:  "uint32_be",
+				Value:     fmt.Sprintf("0x%08X", crcVal),
+				Offset:    off + 8 + cLen,
+				Length:    4,
+				RawHash:   crc32.ChecksumIEEE(crcBuf[:]),
+				RawSHA256: sha256.Sum256(crcBuf[:]),
 			},
 		)
 
@@ -620,12 +676,15 @@ func readFullAt(r io.ReaderAt, dst []byte, off int64) error {
 	return io.ErrUnexpectedEOF
 }
 
-func streamCRC32(r io.ReaderAt, start, length int64) (uint32, error) {
+func streamHashesWithBuf(r io.ReaderAt, start, length int64, buf []byte) (uint32, [32]byte, error) {
 	if length <= 0 {
-		return 0, nil
+		return 0, sha256.Sum256(nil), nil
 	}
-	h := crc32.NewIEEE()
-	buf := make([]byte, structStreamBufSize)
+	if len(buf) == 0 {
+		buf = make([]byte, structStreamBufSize)
+	}
+	hCRC := crc32.NewIEEE()
+	hSHA := sha256.New()
 	pos := start
 	end := start + length
 	for pos < end {
@@ -634,12 +693,15 @@ func streamCRC32(r io.ReaderAt, start, length int64) (uint32, error) {
 			toRead = end - pos
 		}
 		if err := readFullAt(r, buf[:toRead], pos); err != nil {
-			return 0, err
+			return 0, [32]byte{}, err
 		}
-		_, _ = h.Write(buf[:toRead])
+		_, _ = hCRC.Write(buf[:toRead])
+		_, _ = hSHA.Write(buf[:toRead])
 		pos += toRead
 	}
-	return h.Sum32(), nil
+	var sum [32]byte
+	copy(sum[:], hSHA.Sum(nil))
+	return hCRC.Sum32(), sum, nil
 }
 
 func sanitizeChunkTag(b []byte) string {

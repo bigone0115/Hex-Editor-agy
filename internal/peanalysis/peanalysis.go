@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"hex_editor_agy/internal/analyzer"
 	"hex_editor_agy/internal/search"
@@ -219,6 +221,17 @@ func ParseRulesJSON(raw []byte) ([]CapabilityRule, error) {
 		if len(r.APIs.All) == 0 && len(r.APIs.Any) == 0 && len(r.Strings.All) == 0 && len(r.Strings.Any) == 0 {
 			return nil, fmt.Errorf("규칙 '%s': apis 또는 strings 조건이 비어 있습니다", r.ID)
 		}
+		for _, p := range append(append([]string(nil), r.APIs.All...), r.APIs.Any...) {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" || strings.TrimSuffix(trimmed, "*") == "" {
+				return nil, fmt.Errorf("규칙 '%s': 유효하지 않은 API 패턴(%q)입니다", r.ID, p)
+			}
+		}
+		for _, q := range append(append([]string(nil), r.Strings.All...), r.Strings.Any...) {
+			if strings.TrimSpace(q) == "" {
+				return nil, fmt.Errorf("규칙 '%s': 비어 있거나 공백뿐인 문자열 패턴입니다", r.ID)
+			}
+		}
 		r.Severity = normalizeSeverity(r.Severity)
 		out = append(out, r)
 	}
@@ -297,7 +310,7 @@ func analyzeAtTime(r io.ReaderAt, size int64, rules []CapabilityRule, now time.T
 		allFuncs = append(allFuncs, dll.Functions...)
 	}
 
-	// 3. Evaluate JSON capability rules (API AND/OR + optional streaming string conditions)
+	// 3. Evaluate JSON capability rules (API AND/OR + optional streaming ASCII/UTF-16LE string conditions)
 	strCache := make(map[string][]search.Match)
 	findStr := func(query string) []search.Match {
 		key := strings.ToLower(query)
@@ -311,6 +324,15 @@ func analyzeAtTime(r io.ReaderAt, size int64, rules []CapabilityRule, now time.T
 			scanLimit = maxStrScan
 		}
 		matches := search.SearchTextReader(r, int(scanLimit), query, false, 4)
+		if len(matches) < 4 {
+			wMatches := searchUTF16LEReader(r, scanLimit, query, 4-len(matches))
+			matches = append(matches, wMatches...)
+			if len(matches) > 1 {
+				sort.Slice(matches, func(i, j int) bool {
+					return matches[i].Offset < matches[j].Offset
+				})
+			}
+		}
 		strCache[key] = matches
 		return matches
 	}
@@ -433,6 +455,9 @@ func matchImportedAPI(funcs []templates.PEImportFunc, pattern string) (templates
 	}
 	isPrefix := strings.HasSuffix(pat, "*")
 	core := strings.TrimSuffix(pat, "*")
+	if core == "" {
+		return templates.PEImportFunc{}, false
+	}
 	for _, fn := range funcs {
 		if fn.IsOrdinal {
 			continue
@@ -448,6 +473,73 @@ func matchImportedAPI(funcs []templates.PEImportFunc, pattern string) (templates
 	return templates.PEImportFunc{}, false
 }
 
+// searchUTF16LEReader performs a case-insensitive streaming UTF-16LE search over r up to limit bytes.
+func searchUTF16LEReader(r io.ReaderAt, limit int64, query string, maxResults int) []search.Match {
+	if r == nil || limit < 2 || query == "" || maxResults <= 0 {
+		return nil
+	}
+	lowerRunes := make([]rune, 0, len(query))
+	for _, ch := range query {
+		lowerRunes = append(lowerRunes, unicode.ToLower(ch))
+	}
+	u16 := utf16.Encode(lowerRunes)
+	if len(u16) == 0 {
+		return nil
+	}
+	patBytes := len(u16) * 2
+	if int64(patBytes) > limit {
+		return nil
+	}
+
+	const chunkSize = 256 * 1024
+	overlap := patBytes - 1
+	buf := make([]byte, chunkSize+overlap)
+	var matches []search.Match
+
+	for base := int64(0); base < limit && len(matches) < maxResults; base += chunkSize {
+		toRead := int64(chunkSize + overlap)
+		if base+toRead > limit {
+			toRead = limit - base
+		}
+		n, err := r.ReadAt(buf[:toRead], base)
+		if n < patBytes {
+			break
+		}
+		scanEnd := n - patBytes
+		if scanEnd >= chunkSize {
+			scanEnd = chunkSize - 1
+		}
+		for i := 0; i <= scanEnd && len(matches) < maxResults; i++ {
+			ok := true
+			for k, want := range u16 {
+				got := uint16(buf[i+k*2]) | (uint16(buf[i+k*2+1]) << 8)
+				if got != want {
+					if got >= 'A' && got <= 'Z' {
+						got += 32
+					} else if got >= 0x80 {
+						got = uint16(unicode.ToLower(rune(got)))
+					}
+					if got != want {
+						ok = false
+						break
+					}
+				}
+			}
+			if ok {
+				matches = append(matches, search.Match{
+					Offset: int(base) + i,
+					Length: patBytes,
+				})
+				i += patBytes - 1
+			}
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	return matches
+}
+
 func evaluateHeuristics(r io.ReaderAt, size int64, tbl *templates.PEImportTable, rep *Report, now time.Time) {
 	const (
 		scnMemExecute uint32 = 0x20000000
@@ -457,7 +549,17 @@ func evaluateHeuristics(r io.ReaderAt, size int64, tbl *templates.PEImportTable,
 	hasExecSection := false
 	upxDetected := false
 	const maxTotalEntropyBytes int64 = 16 * 1024 * 1024
+	const maxPerSectionEntropyBytes int64 = 4 * 1024 * 1024
 	var totalEntropyRead int64
+
+	// Count readable sections upfront to distribute entropy sampling budget fairly (water-filling)
+	// so large early sections cannot starve later sections of entropy inspection.
+	remReadable := 0
+	for _, s := range tbl.Sections {
+		if s.RawSize > 0 && int64(s.RawOffset) < size {
+			remReadable++
+		}
+	}
 
 	for idx, s := range tbl.Sections {
 		isExec := (s.Characteristics & scnMemExecute) != 0
@@ -467,20 +569,34 @@ func evaluateHeuristics(r io.ReaderAt, size int64, tbl *templates.PEImportTable,
 		}
 
 		ent := 0.0
-		if s.RawSize > 0 && int64(s.RawOffset) < size && totalEntropyRead < maxTotalEntropyBytes {
+		var readLen int64
+		if s.RawSize > 0 && int64(s.RawOffset) < size {
 			avail := size - int64(s.RawOffset)
-			readLen := int64(s.RawSize)
+			readLen = int64(s.RawSize)
 			if readLen > avail {
 				readLen = avail
 			}
-			if remain := maxTotalEntropyBytes - totalEntropyRead; readLen > remain {
-				readLen = remain
+			remain := maxTotalEntropyBytes - totalEntropyRead
+			if remain > 0 && remReadable > 0 {
+				fairShare := remain / int64(remReadable)
+				if fairShare < 512 && remain >= 512 {
+					fairShare = 512
+				}
+				if readLen > fairShare {
+					readLen = fairShare
+				}
+				if readLen > maxPerSectionEntropyBytes {
+					readLen = maxPerSectionEntropyBytes
+				}
+				if readLen > remain {
+					readLen = remain
+				}
+				ent = streamSectionEntropy(r, int64(s.RawOffset), readLen)
+				totalEntropyRead += readLen
+			} else {
+				readLen = 0
 			}
-			if readLen > 4*1024*1024 {
-				readLen = 4 * 1024 * 1024
-			}
-			ent = streamSectionEntropy(r, int64(s.RawOffset), readLen)
-			totalEntropyRead += readLen
+			remReadable--
 		}
 
 		rep.Sections = append(rep.Sections, SectionMetric{
@@ -494,9 +610,9 @@ func evaluateHeuristics(r io.ReaderAt, size int64, tbl *templates.PEImportTable,
 			IsWritable:      isWrite,
 		})
 
-		// 1. UPX section name detection
+		// 1. UPX section name detection (UPX0/UPX1/UPX2/.UPX0/.UPX1...)
 		upName := strings.ToUpper(strings.TrimSpace(s.Name))
-		if strings.HasPrefix(upName, "UPX") || upName == ".UPX" {
+		if strings.HasPrefix(upName, "UPX") || strings.HasPrefix(upName, ".UPX") {
 			upxDetected = true
 			rep.Heuristics = append(rep.Heuristics, HeuristicAlert{
 				Kind:     "PACKER",
@@ -508,15 +624,15 @@ func evaluateHeuristics(r io.ReaderAt, size int64, tbl *templates.PEImportTable,
 			})
 		}
 
-		// 2. High section entropy (> 7.2)
-		if s.RawSize >= 512 && ent > 7.2 {
+		// 2. High section entropy (> 7.2) based on actually sampled bytes (>= 512 B)
+		if readLen >= 512 && ent > 7.2 {
 			rep.Heuristics = append(rep.Heuristics, HeuristicAlert{
 				Kind:     "ENTROPY",
 				Severity: SeverityMedium,
 				Title:    fmt.Sprintf("고엔트로피 섹션 '%s' (%.2f bits/byte)", s.Name, ent),
 				Detail:   "엔트로피가 7.2를 초과하여 압축 또는 암호화(패킹)된 섹션일 가능성이 높습니다.",
 				Offset:   int64(s.RawOffset),
-				Length:   int(minInt64PE(int64(s.RawSize), 4096)),
+				Length:   int(minInt64PE(readLen, 4096)),
 			})
 		}
 
@@ -551,26 +667,57 @@ func evaluateHeuristics(r io.ReaderAt, size int64, tbl *templates.PEImportTable,
 		}
 	}
 
-	// 1b. UPX! signature check inside PE header/stub (if not already detected by section name)
+	// 1b. UPX! signature check inside PE header/stub and file tail (if not already detected by section name)
 	if !upxDetected {
 		hdrLim := size
 		if hdrLim > 8192 {
 			hdrLim = 8192
 		}
+		var upxOff int64 = -1
 		if ms := search.SearchTextReader(r, int(hdrLim), "UPX!", true, 1); len(ms) > 0 {
+			upxOff = int64(ms[0].Offset)
+		} else if size > hdrLim {
+			tailStart := size - 8192
+			if tailStart < hdrLim-3 {
+				tailStart = hdrLim - 3
+			}
+			if tailStart < 0 {
+				tailStart = 0
+			}
+			tailLen := size - tailStart
+			sr := io.NewSectionReader(r, tailStart, tailLen)
+			if ms := search.SearchTextReader(sr, int(tailLen), "UPX!", true, 1); len(ms) > 0 {
+				upxOff = tailStart + int64(ms[0].Offset)
+			}
+		}
+		if upxOff >= 0 {
 			rep.Heuristics = append(rep.Heuristics, HeuristicAlert{
 				Kind:     "PACKER",
 				Severity: SeverityHigh,
 				Title:    "UPX! 시그니처 탐지",
-				Detail:   fmt.Sprintf("오프셋 0x%X에서 UPX 패커 시그니처('UPX!')가 발견되었습니다.", ms[0].Offset),
-				Offset:   int64(ms[0].Offset),
+				Detail:   fmt.Sprintf("오프셋 0x%X에서 UPX 패커 시그니처('UPX!')가 발견되었습니다.", upxOff),
+				Offset:   upxOff,
 				Length:   4,
 			})
 		}
 	}
 
-	// 5. Extremely low import count
-	if hasExecSection && len(tbl.Sections) > 0 && tbl.TotalImports <= 3 {
+	// 5. Extremely low import count (exempt normal .NET CLR stubs importing mscoree.dll!_CorExeMain/_CorDllMain)
+	isDotNetStub := false
+	for _, dll := range tbl.DLLs {
+		if strings.EqualFold(dll.Name, "mscoree.dll") {
+			for _, fn := range dll.Functions {
+				if strings.EqualFold(fn.Name, "_CorExeMain") || strings.EqualFold(fn.Name, "_CorDllMain") {
+					isDotNetStub = true
+					break
+				}
+			}
+		}
+		if isDotNetStub {
+			break
+		}
+	}
+	if hasExecSection && len(tbl.Sections) > 0 && tbl.TotalImports <= 3 && !isDotNetStub {
 		rep.Heuristics = append(rep.Heuristics, HeuristicAlert{
 			Kind:     "IMPORT_COUNT",
 			Severity: SeverityMedium,

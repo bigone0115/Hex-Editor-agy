@@ -3,6 +3,7 @@ package ui
 import (
 	"image/color"
 	"os"
+	"path/filepath"
 
 	"gioui.org/font"
 	"gioui.org/font/gofont"
@@ -113,40 +114,45 @@ func NewWorkstationTheme() *WorkstationTheme {
 	monoFamily := font.Typeface("Go Mono")
 	uiFamily := font.Typeface("Go")
 
-	// 1. Load Windows Consolas for razor-sharp tabular hex rendering
-	monoCandidates := []string{
-		`C:\Windows\Fonts\consola.ttf`,
-		`C:\Windows\Fonts\consolab.ttf`,
-		`C:\Windows\Fonts\CascadiaMono.ttf`,
+	windir := os.Getenv("WINDIR")
+	if windir == "" {
+		windir = `C:\Windows`
 	}
-	for _, path := range monoCandidates {
-		if raw, err := os.ReadFile(path); err == nil {
-			if faces, err := opentype.ParseCollection(raw); err == nil && len(faces) > 0 {
-				for i := range faces {
-					faces[i].Font.Typeface = "Consolas"
-				}
-				collection = append(collection, faces...)
-				monoFamily = "Consolas"
+	fontsDir := filepath.Join(windir, "Fonts")
+
+	loadFamily := func(typeface font.Typeface, files []string) bool {
+		loaded := false
+		for _, name := range files {
+			path := filepath.Join(fontsDir, name)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				continue
 			}
+			faces, err := opentype.ParseCollection(raw)
+			if err != nil || len(faces) == 0 {
+				continue
+			}
+			for i := range faces {
+				faces[i].Font.Typeface = typeface
+			}
+			collection = append(collection, faces...)
+			loaded = true
 		}
+		return loaded
 	}
 
-	// 2. Load Windows Malgun Gothic / Segoe UI for Korean & UI control plane
-	uiCandidates := []string{
-		`C:\Windows\Fonts\malgun.ttf`,
-		`C:\Windows\Fonts\malgunbd.ttf`,
-		`C:\Windows\Fonts\segoeui.ttf`,
+	// 1. Load Windows Consolas for razor-sharp tabular hex rendering (fallback to CascadiaMono only if unavailable)
+	if loadFamily("Consolas", []string{"consola.ttf", "consolab.ttf"}) {
+		monoFamily = "Consolas"
+	} else if loadFamily("Cascadia Mono", []string{"CascadiaMono.ttf"}) {
+		monoFamily = "Cascadia Mono"
 	}
-	for _, path := range uiCandidates {
-		if raw, err := os.ReadFile(path); err == nil {
-			if faces, err := opentype.ParseCollection(raw); err == nil && len(faces) > 0 {
-				for i := range faces {
-					faces[i].Font.Typeface = "Malgun Gothic"
-				}
-				collection = append(collection, faces...)
-				uiFamily = "Malgun Gothic"
-			}
-		}
+
+	// 2. Load Windows Malgun Gothic for Korean & UI control plane (fallback to Segoe UI only if unavailable)
+	if loadFamily("Malgun Gothic", []string{"malgun.ttf", "malgunbd.ttf"}) {
+		uiFamily = "Malgun Gothic"
+	} else if loadFamily("Segoe UI", []string{"segoeui.ttf", "segoeuib.ttf"}) {
+		uiFamily = "Segoe UI"
 	}
 
 	// 3. Append built-in Go fonts as fallback

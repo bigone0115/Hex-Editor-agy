@@ -74,6 +74,9 @@ func ParseKeyOrIV(raw string) ([]byte, error) {
 		}
 		hexPart = strings.ReplaceAll(hexPart, " ", "")
 		hexPart = strings.ReplaceAll(hexPart, "-", "")
+		if hexPart == "" {
+			return nil, errors.New("Hex 키/IV 값이 비어 있습니다")
+		}
 		if len(hexPart)%2 != 0 {
 			return nil, errors.New("Hex 키/IV는 짝수 길이여야 합니다")
 		}
@@ -232,10 +235,12 @@ func BruteForceXOR(data []byte, topN int) []XORCandidate {
 	if len(data) == 0 {
 		return nil
 	}
-	if topN <= 0 || topN > 256 {
+	if topN <= 0 {
 		topN = 12
+	} else if topN > 256 {
+		topN = 256
 	}
-	// Cap scoring window to 64KB for responsiveness while still decoding full slice for topN.
+	// Cap scoring window to 64KB for responsiveness.
 	sample := data
 	if len(sample) > 65536 {
 		sample = data[:65536]
@@ -259,17 +264,37 @@ func BruteForceXOR(data []byte, topN int) []XORCandidate {
 	}
 
 	sort.Slice(cands, func(i, j int) bool {
-		return cands[i].Score > cands[j].Score
+		if cands[i].Score != cands[j].Score {
+			return cands[i].Score > cands[j].Score
+		}
+		return cands[i].Key < cands[j].Key
 	})
 
 	if len(cands) > topN {
 		cands = cands[:topN]
 	}
+
+	// Guard against OOM when a large slice is brute-forced with a high topN:
+	// keep total decoded allocation across candidates bounded to MaxDecompressBytes (32 MiB).
+	decodeLen := len(data)
+	if len(cands) > 0 && int64(decodeLen)*int64(len(cands)) > MaxDecompressBytes {
+		perCand := int(MaxDecompressBytes / int64(len(cands)))
+		if perCand < len(sample) {
+			perCand = len(sample)
+		}
+		if perCand < decodeLen {
+			decodeLen = perCand
+		}
+	}
 	for i := range cands {
-		dec := make([]byte, len(data))
+		n := decodeLen
+		if i == 0 && len(data) <= MaxDecompressBytes {
+			n = len(data)
+		}
+		dec := make([]byte, n)
 		k := cands[i].Key
-		for j, b := range data {
-			dec[j] = b ^ k
+		for j := 0; j < n; j++ {
+			dec[j] = data[j] ^ k
 		}
 		cands[i].Decoded = dec
 	}
@@ -507,15 +532,24 @@ func scorePlaintext(buf []byte) (score float64, printRatio float64, entropy floa
 	letterRatio := float64(letters) / n
 	commonRatio := float64(common) / n
 
+	uniqueBytes := 0
 	for _, c := range counts {
 		if c > 0 {
+			uniqueBytes++
 			p := float64(c) / n
 			entropy -= p * math.Log2(p)
 		}
 	}
 
-	// Higher printable + English letter density + moderate/low entropy -> higher score
+	// Higher printable + English letter density + moderate/low entropy -> higher score.
+	// Penalize degenerate zero-entropy / single-character runs (e.g. 0x00^'e' == "eeee...")
+	// so uniform padding never outscores genuine varied plaintext.
 	score = printRatio*55.0 + letterRatio*30.0 + commonRatio*25.0 - math.Abs(entropy-4.2)*4.0
+	if len(buf) >= 4 && uniqueBytes <= 1 {
+		score -= 45.0
+	} else if len(buf) >= 8 && entropy < 0.5 {
+		score -= (0.5 - entropy) * 70.0
+	}
 	return score, printRatio, entropy
 }
 

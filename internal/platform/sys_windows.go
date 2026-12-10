@@ -16,35 +16,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// MemoryPatchSpan describes a contiguous modified range to verify and patch in a target process.
-type MemoryPatchSpan struct {
-	Offset   int
-	OrigData []byte
-	NewData  []byte
-}
-
-// ProcessInfo represents a running Windows process enumerated via Toolhelp32.
-type ProcessInfo struct {
-	PID     uint32
-	Name    string
-	Threads uint32
-}
-
-// MemoryRegion represents a committed, readable virtual memory region of a process.
-type MemoryRegion struct {
-	BaseAddr uint64
-	Size     uint64
-	Protect  string
-}
-
-// DiskVolumeInfo represents a physical drive or logical volume target for raw sector reading.
-type DiskVolumeInfo struct {
-	DevicePath  string
-	DisplayName string
-	TypeName    string
-	IsPhysical  bool
-}
-
 // ListProcesses enumerates currently running Windows processes.
 func ListProcesses() ([]ProcessInfo, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
@@ -98,7 +69,7 @@ func ListProcessMemoryRegions(pid uint32) ([]MemoryRegion, error) {
 
 	regions := make([]MemoryRegion, 0, 128)
 	var addr uintptr
-	const maxRegions = 256
+	const maxRegions = 4096
 
 	for len(regions) < maxRegions {
 		var mbi windows.MemoryBasicInformation
@@ -112,7 +83,8 @@ func ListProcessMemoryRegions(pid uint32) ([]MemoryRegion, error) {
 
 		isCommitted := mbi.State == windows.MEM_COMMIT
 		isGuard := (mbi.Protect & windows.PAGE_GUARD) != 0
-		isNoAccess := (mbi.Protect & 0xFF) == windows.PAGE_NOACCESS
+		baseProt := mbi.Protect & 0xFF
+		isNoAccess := baseProt == 0 || baseProt == windows.PAGE_NOACCESS
 		if isCommitted && !isGuard && !isNoAccess && mbi.RegionSize > 0 {
 			regions = append(regions, MemoryRegion{
 				BaseAddr: uint64(mbi.BaseAddress),
@@ -156,6 +128,9 @@ func ReadProcessMemoryRegion(pid uint32, baseAddr uint64, size int) ([]byte, err
 	if size <= 0 {
 		return nil, fmt.Errorf("읽을 메모리 크기는 1 바이트 이상이어야 합니다")
 	}
+	if baseAddr > uint64(^uintptr(0)) {
+		return nil, fmt.Errorf("메모리 주소(0x%X)가 현재 플랫폼 포인터 범위를 초과합니다", baseAddr)
+	}
 	const maxSingleRead = 8 * 1024 * 1024 // 8 MB safety cap
 	if size > maxSingleRead {
 		size = maxSingleRead
@@ -176,6 +151,9 @@ func ReadProcessMemoryRegion(pid uint32, baseAddr uint64, size int) ([]byte, err
 	if err != nil && readBytes == 0 {
 		return nil, fmt.Errorf("ReadProcessMemory 실패 (0x%X): %w", baseAddr, err)
 	}
+	if readBytes == 0 {
+		return nil, fmt.Errorf("읽은 메모리가 0 바이트입니다 (0x%X)", baseAddr)
+	}
 	return buf[:readBytes], nil
 }
 
@@ -184,6 +162,9 @@ func ReadProcessMemoryRegion(pid uint32, baseAddr uint64, size int) ([]byte, err
 func WriteProcessMemoryRegion(pid uint32, baseAddr uint64, data []byte) error {
 	if len(data) == 0 {
 		return nil
+	}
+	if baseAddr > uint64(^uintptr(0)) {
+		return fmt.Errorf("메모리 주소(0x%X)가 현재 플랫폼 포인터 범위를 초과합니다", baseAddr)
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_VM_WRITE|windows.PROCESS_VM_OPERATION, false, pid)
 	if err != nil {
@@ -221,10 +202,12 @@ func VerifyAndPatchProcessMemory(pid uint32, baseAddr uint64, spans []MemoryPatc
 	defer windows.CloseHandle(h)
 
 	// Phase 1: Verify all target spans still match OrigData before modifying a single byte.
+	validCount := 0
 	for _, sp := range spans {
 		if len(sp.NewData) == 0 {
 			continue
 		}
+		validCount++
 		if sp.Offset < 0 || uint64(sp.Offset) > math.MaxUint64-baseAddr {
 			return 0, fmt.Errorf("잘못된 메모리 오프셋 (0x%X)", sp.Offset)
 		}
@@ -232,21 +215,54 @@ func VerifyAndPatchProcessMemory(pid uint32, baseAddr uint64, spans []MemoryPatc
 			return 0, errors.New("원본 RAM 스냅샷과 크기가 일치하지 않습니다 (삽입/삭제가 포함된 RAM 탭은 직접 기록할 수 없습니다)")
 		}
 		targetAddr := baseAddr + uint64(sp.Offset)
+		if targetAddr > uint64(^uintptr(0)) {
+			return 0, fmt.Errorf("메모리 주소(0x%X)가 현재 플랫폼 포인터 범위를 초과합니다", targetAddr)
+		}
 		if uint64(len(sp.NewData)) > math.MaxUint64-targetAddr {
 			return 0, fmt.Errorf("메모리 패치 범위 오버플로 (0x%X + %d B)", targetAddr, len(sp.NewData))
 		}
 		live := make([]byte, len(sp.OrigData))
 		var nRead uintptr
-		if err := windows.ReadProcessMemory(h, uintptr(targetAddr), &live[0], uintptr(len(live)), &nRead); err != nil || int(nRead) != len(live) {
-			return 0, fmt.Errorf("대상 메모리 검증 읽기 실패 (0x%X): %v", targetAddr, err)
+		if err := windows.ReadProcessMemory(h, uintptr(targetAddr), &live[0], uintptr(len(live)), &nRead); err != nil {
+			return 0, fmt.Errorf("대상 메모리 검증 읽기 실패 (0x%X): %w", targetAddr, err)
+		}
+		if int(nRead) != len(live) {
+			return 0, fmt.Errorf("대상 메모리 검증 부분 읽기 오류 (0x%X): 요청 %d B 중 %d B만 읽힘", targetAddr, len(live), int(nRead))
 		}
 		if !bytes.Equal(live, sp.OrigData) {
 			return 0, fmt.Errorf("충돌 감지 (0x%X): 최초 읽기 이후 대상 프로세스 메모리가 변경되었습니다. 쓰기를 취소했으니 RAM을 다시 읽어 오세요", targetAddr)
 		}
 	}
+	if validCount == 0 {
+		return 0, errors.New("기록할 수정 바이트가 없습니다")
+	}
 
 	// Phase 2: Write only modified spans and verify exact written byte count.
+	// On mid-batch failure, attempt best-effort rollback of previously written spans.
+	rollbackWritten := func(applied []MemoryPatchSpan) string {
+		if len(applied) == 0 {
+			return ""
+		}
+		okAll := true
+		for i := len(applied) - 1; i >= 0; i-- {
+			prev := applied[i]
+			if len(prev.OrigData) == 0 {
+				continue
+			}
+			addr := baseAddr + uint64(prev.Offset)
+			var wBack uintptr
+			if rerr := windows.WriteProcessMemory(h, uintptr(addr), &prev.OrigData[0], uintptr(len(prev.OrigData)), &wBack); rerr != nil || int(wBack) != len(prev.OrigData) {
+				okAll = false
+			}
+		}
+		if okAll {
+			return " (이전 구간 원본 롤백 완료)"
+		}
+		return " (경고: 이전 구간 롤백 중 일부 실패 — RAM을 다시 읽어 상태를 확인하세요)"
+	}
+
 	totalWritten := 0
+	applied := make([]MemoryPatchSpan, 0, validCount)
 	for _, sp := range spans {
 		if len(sp.NewData) == 0 {
 			continue
@@ -254,11 +270,14 @@ func VerifyAndPatchProcessMemory(pid uint32, baseAddr uint64, spans []MemoryPatc
 		targetAddr := baseAddr + uint64(sp.Offset)
 		var written uintptr
 		if err := windows.WriteProcessMemory(h, uintptr(targetAddr), &sp.NewData[0], uintptr(len(sp.NewData)), &written); err != nil {
-			return totalWritten, fmt.Errorf("WriteProcessMemory 실패 (0x%X): %w", targetAddr, err)
+			rbMsg := rollbackWritten(applied)
+			return totalWritten, fmt.Errorf("WriteProcessMemory 실패 (0x%X): %w%s", targetAddr, err, rbMsg)
 		}
 		if int(written) != len(sp.NewData) {
-			return totalWritten + int(written), fmt.Errorf("부분 기록 오류 (0x%X): 요청 %d B 중 %d B만 기록됨", targetAddr, len(sp.NewData), int(written))
+			rbMsg := rollbackWritten(applied)
+			return totalWritten + int(written), fmt.Errorf("부분 기록 오류 (0x%X): 요청 %d B 중 %d B만 기록됨%s", targetAddr, len(sp.NewData), int(written), rbMsg)
 		}
+		applied = append(applied, sp)
 		totalWritten += int(written)
 	}
 	return totalWritten, nil
@@ -344,10 +363,7 @@ func ListDiskTargets() []DiskVolumeInfo {
 	return out
 }
 
-const (
-	ioctlDiskGetDriveGeometry = 0x00070000
-	maxDiskReadBytes          = 16 * 1024 * 1024 // 16 MB safety cap per read
-)
+const ioctlDiskGetDriveGeometry = 0x00070000
 
 // QueryLogicalSectorSize queries the logical sector size (BytesPerSector) of an open disk/volume handle
 // via IOCTL_DISK_GET_DRIVE_GEOMETRY. Falls back to 512 bytes if the device does not report geometry.
@@ -370,34 +386,6 @@ func QueryLogicalSectorSize(h windows.Handle) uint32 {
 		}
 	}
 	return 512
-}
-
-// CalcSectorByteOffset safely computes startLBA * sectorSize with uint64/int64 overflow protection.
-func CalcSectorByteOffset(startLBA uint64, sectorSize uint32) (int64, error) {
-	if sectorSize == 0 {
-		return 0, errors.New("잘못된 섹터 크기(0)")
-	}
-	ss := uint64(sectorSize)
-	if startLBA > uint64(math.MaxInt64)/ss {
-		return 0, fmt.Errorf("LBA 오프셋 오버플로: LBA %d * %d bytes가 64비트 범위를 초과합니다", startLBA, sectorSize)
-	}
-	return int64(startLBA * ss), nil
-}
-
-// CalcSectorReadSize safely computes sectorCount * sectorSize with bounds and overflow protection.
-func CalcSectorReadSize(sectorCount int, sectorSize uint32) (int, error) {
-	if sectorCount <= 0 {
-		return 0, errors.New("섹터 수는 1 이상이어야 합니다")
-	}
-	if sectorSize == 0 {
-		return 0, errors.New("잘못된 섹터 크기(0)")
-	}
-	ss := uint64(sectorSize)
-	sc := uint64(sectorCount)
-	if sc > uint64(maxDiskReadBytes)/ss {
-		return 0, fmt.Errorf("읽기 크기 초과: 최대 %d MB(%d 섹터)까지 한 번에 읽을 수 있습니다", maxDiskReadBytes/(1024*1024), maxDiskReadBytes/int(sectorSize))
-	}
-	return int(sc * ss), nil
 }
 
 // ReadDiskSectors reads sectorCount logical sectors starting at startLBA (read-only).
@@ -452,8 +440,14 @@ func ReadDiskSectorsEx(devicePath string, startLBA uint64, sectorCount int) ([]b
 
 	buf := make([]byte, totalBytes)
 	var nRead uint32
-	if err := windows.ReadFile(h, buf, &nRead, nil); err != nil && nRead == 0 {
+	if err := windows.ReadFile(h, buf, &nRead, nil); err != nil {
+		if nRead > 0 {
+			return buf[:nRead], sectorSize, fmt.Errorf("디스크 섹터 부분 읽기 오류 (%s, LBA %d, %d/%d B): %w", devicePath, startLBA, nRead, totalBytes, err)
+		}
 		return nil, sectorSize, fmt.Errorf("디스크 섹터 읽기 실패 (%s, LBA %d): %w", devicePath, startLBA, err)
+	}
+	if nRead == 0 {
+		return nil, sectorSize, fmt.Errorf("디스크 범위를 초과했거나 읽을 수 있는 섹터가 없습니다 (%s, LBA %d)", devicePath, startLBA)
 	}
 	return buf[:nRead], sectorSize, nil
 }

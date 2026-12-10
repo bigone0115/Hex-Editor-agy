@@ -35,7 +35,22 @@ func (pt *pieceTable) Len() int {
 }
 
 func (pt *pieceTable) isPristine() bool {
+	if len(pt.orig) == 0 {
+		return len(pt.pieces) == 0
+	}
 	return len(pt.pieces) == 1 && !pt.pieces[0].fromAdd && pt.pieces[0].start == 0 && pt.pieces[0].length == len(pt.orig)
+}
+
+func (pt *pieceTable) maxOrigEnd() int {
+	maxEnd := 0
+	for _, p := range pt.pieces {
+		if !p.fromAdd {
+			if end := p.start + p.length; end > maxEnd {
+				maxEnd = end
+			}
+		}
+	}
+	return maxEnd
 }
 
 func (pt *pieceTable) sliceOf(p piece) []byte {
@@ -250,14 +265,14 @@ func (pt *pieceTable) WriteTo(w io.Writer) (int64, error) {
 		if err != nil {
 			return total, err
 		}
+		if n != p.length {
+			return total, io.ErrShortWrite
+		}
 	}
 	return total, nil
 }
 
 func (pt *pieceTable) Materialize() []byte {
-	if pt.isPristine() {
-		return pt.orig
-	}
 	out := make([]byte, pt.totalLen)
 	pos := 0
 	for _, p := range pt.pieces {

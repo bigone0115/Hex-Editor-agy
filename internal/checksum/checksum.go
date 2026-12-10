@@ -102,11 +102,12 @@ func (a stdHashAlg) NewHash() hash.Hash { return a.ctor() }
 
 // Registry of built-in generic checksum algorithms (extensible for dynamic templates).
 var (
-	AlgCRC32IEEE  Algorithm = stdHashAlg{name: "CRC-32 (IEEE)", size: 4, ctor: func() hash.Hash { return crc32.NewIEEE() }}
-	AlgCRC32C     Algorithm = stdHashAlg{name: "CRC-32C (Castagnoli)", size: 4, ctor: func() hash.Hash { return crc32.New(crc32.MakeTable(crc32.Castagnoli)) }}
-	AlgAdler32    Algorithm = stdHashAlg{name: "Adler-32", size: 4, ctor: func() hash.Hash { return adler32.New() }}
-	AlgCRC16CCITT Algorithm = stdHashAlg{name: "CRC-16/CCITT-FALSE", size: 2, ctor: func() hash.Hash { return newCRC16(0x1021, 0xFFFF, false) }}
-	AlgCRC16IBM   Algorithm = stdHashAlg{name: "CRC-16/MODBUS", size: 2, ctor: func() hash.Hash { return newCRC16(0xA001, 0xFFFF, true) }}
+	AlgCRC32IEEE   Algorithm = stdHashAlg{name: "CRC-32 (IEEE)", size: 4, ctor: func() hash.Hash { return crc32.NewIEEE() }}
+	AlgCRC32C      Algorithm = stdHashAlg{name: "CRC-32C (Castagnoli)", size: 4, ctor: func() hash.Hash { return crc32.New(crc32.MakeTable(crc32.Castagnoli)) }}
+	AlgAdler32     Algorithm = stdHashAlg{name: "Adler-32", size: 4, ctor: func() hash.Hash { return adler32.New() }}
+	AlgCRC16CCITT  Algorithm = stdHashAlg{name: "CRC-16/CCITT-FALSE", size: 2, ctor: func() hash.Hash { return newCRC16(0x1021, 0xFFFF, false) }}
+	AlgCRC16IBM    Algorithm = stdHashAlg{name: "CRC-16/IBM (ARC)", size: 2, ctor: func() hash.Hash { return newCRC16(0xA001, 0x0000, true) }}
+	AlgCRC16MODBUS Algorithm = stdHashAlg{name: "CRC-16/MODBUS", size: 2, ctor: func() hash.Hash { return newCRC16(0xA001, 0xFFFF, true) }}
 )
 
 // LookupAlgorithm resolves a generic checksum algorithm by name (for template/script extensions).
@@ -120,8 +121,16 @@ func LookupAlgorithm(name string) (Algorithm, bool) {
 		return AlgAdler32, true
 	case "CRC16", "CRC-16", "CRC16_CCITT", "CRC-16/CCITT-FALSE":
 		return AlgCRC16CCITT, true
-	case "CRC16_IBM", "CRC16_MODBUS", "CRC-16/MODBUS":
+	case "CRC16_IBM", "CRC-16/IBM", "CRC16_ARC", "CRC-16/ARC", "CRC-16/IBM (ARC)":
 		return AlgCRC16IBM, true
+	case "CRC16_MODBUS", "CRC-16/MODBUS":
+		return AlgCRC16MODBUS, true
+	case "CRC64", "CRC-64", "CRC64_ECMA", "CRC64-ECMA", "CRC-64/ECMA":
+		return AlgCRC64ECMA, true
+	case "CRC64_ISO", "CRC64-ISO", "CRC-64/ISO":
+		return AlgCRC64ISO, true
+	case "SHA256", "SHA-256":
+		return AlgSHA256, true
 	default:
 		return nil, false
 	}
@@ -144,6 +153,7 @@ type ChecksumSpec struct {
 	ReadOnly           bool
 	SourceLine         int
 	DeclError          string
+	CustomCRC          *CustomCRCParams
 }
 
 // FieldTarget describes one concrete byte span that will be patched when repairing an Entry
@@ -174,6 +184,8 @@ type Entry struct {
 	Status        Status
 	CanRepair     bool
 	Reason        string
+
+	spec *ChecksumSpec // retained for topological DAG cascading recomputation during ApplyRepairs
 }
 
 // Report aggregates all detected checksum fields and diagnostic warnings for a binary.
@@ -227,7 +239,7 @@ func InspectWithOptions(r io.ReaderAt, size int64, opts InspectOptions) Report {
 		rep = inspectPNG(r, size)
 	case len(head) >= 2 && head[0] == 'M' && head[1] == 'Z':
 		rep = inspectPE(r, size)
-	case len(head) >= 4 && bytes.Equal(head[:4], []byte{'P', 'K', 0x03, 0x04}):
+	case len(head) >= 4 && (bytes.Equal(head[:4], []byte{'P', 'K', 0x03, 0x04}) || bytes.Equal(head[:4], []byte{'P', 'K', 0x05, 0x06})):
 		rep = inspectZIP(r, size, opts)
 	default:
 		rep = Report{
@@ -242,10 +254,15 @@ func InspectWithOptions(r io.ReaderAt, size int64, opts InspectOptions) Report {
 // EvaluateSpec evaluates a declarative ChecksumSpec (extension point for dynamic templates)
 // using streaming reads with optional self-field exclusion and ReadOnly enforcement.
 func EvaluateSpec(r io.ReaderAt, size int64, spec ChecksumSpec) Entry {
+	return evaluateSpecWithBuf(r, size, spec, nil)
+}
+
+func evaluateSpecWithBuf(r io.ReaderAt, size int64, spec ChecksumSpec, streamBuf []byte) Entry {
 	fmtName := "TEMPLATE"
 	if spec.TemplateName != "" {
 		fmtName = "TEMPLATE:" + spec.TemplateName
 	}
+	spCopy := spec
 	e := Entry{
 		ID:          spec.Path,
 		Format:      fmtName,
@@ -258,16 +275,17 @@ func EvaluateSpec(r io.ReaderAt, size int64, spec ChecksumSpec) Entry {
 		ExcludeSelf: spec.ExcludeSelf,
 		CurrentHex:  "-",
 		ExpectedHex: "-",
+		spec:        &spCopy,
 	}
 	if spec.DeclError != "" {
 		e.Status = StatusError
 		e.Reason = spec.DeclError
 		return e
 	}
-	alg, ok := LookupAlgorithm(spec.AlgorithmName)
-	if !ok {
+	alg, algErr := resolveSpecAlgorithm(spec)
+	if algErr != nil {
 		e.Status = StatusUnsupported
-		e.Reason = fmt.Sprintf("지원하지 않는 체크섬 알고리즘: %s", spec.AlgorithmName)
+		e.Reason = algErr.Error()
 		return e
 	}
 	e.Algorithm = alg.Name()
@@ -305,7 +323,7 @@ func EvaluateSpec(r io.ReaderAt, size int64, spec ChecksumSpec) Entry {
 	}
 
 	h := alg.NewHash()
-	if err := streamRangeIntoHash(r, h, spec.RangeOffset, spec.RangeLength, spec.ExcludeSelf, spec.FieldOffset, int64(spec.FieldLength)); err != nil {
+	if err := streamRangeIntoHashWithBuf(r, h, spec.RangeOffset, spec.RangeLength, spec.ExcludeSelf, spec.FieldOffset, int64(spec.FieldLength), streamBuf); err != nil {
 		e.Status = StatusError
 		e.Reason = "대상 범위 스트리밍 계산 실패: " + err.Error()
 		return e
@@ -313,7 +331,8 @@ func EvaluateSpec(r io.ReaderAt, size int64, spec ChecksumSpec) Entry {
 	sumBE := h.Sum(nil)
 	exp := make([]byte, len(sumBE))
 	copy(exp, sumBE)
-	if !spec.BigEndian {
+	// Cryptographic digests (SHA-256 = 32B) are byte-order-neutral sequences; only reverse integer checksums for Little-Endian.
+	if !spec.BigEndian && len(exp) <= 8 {
 		reverseBytes(exp)
 	}
 
@@ -334,6 +353,11 @@ func EvaluateSpec(r io.ReaderAt, size int64, spec ChecksumSpec) Entry {
 		if spec.ReadOnly {
 			e.CanRepair = false
 			e.Reason = labelPrefix + "체크섬 불일치 (템플릿 readonly 제약으로 수정 차단)"
+		} else if fieldOverlaps && !spec.ExcludeSelf {
+			// Self-inclusive checksum (exclude_self=false): writing ExpectedBytes mutates the
+			// calculation range itself, invalidating the checksum immediately.
+			e.CanRepair = false
+			e.Reason = labelPrefix + "체크섬 불일치 (자기 포함 exclude_self=false 범위는 자동 복구 차단)"
 		} else {
 			e.CanRepair = true
 			e.Reason = labelPrefix + "체크섬 불일치"
@@ -342,8 +366,9 @@ func EvaluateSpec(r io.ReaderAt, size int64, spec ChecksumSpec) Entry {
 	return e
 }
 
-// EvaluateTemplateSpecs validates inter-spec dependencies (detecting circular dependencies and
-// conflicting overlapping checksum fields) and evaluates all template-declared checksums via streaming reads.
+// EvaluateTemplateSpecs validates inter-spec dependencies (detecting circular dependencies,
+// conflicting overlapping checksum fields, and nested DAG repair ordering) and evaluates all
+// template-declared checksums via streaming reads.
 func EvaluateTemplateSpecs(r io.ReaderAt, size int64, specs []ChecksumSpec) []Entry {
 	if len(specs) == 0 {
 		return nil
@@ -374,15 +399,55 @@ func EvaluateTemplateSpecs(r io.ReaderAt, size int64, specs []ChecksumSpec) []En
 
 	inCycle := detectCycles(n, adj)
 
-	// 2. Evaluate each spec with cycle/conflict diagnostics
+	// 2. Evaluate each spec with cycle/conflict diagnostics using a single reusable streaming buffer.
+	streamBuf := make([]byte, streamBufSize)
 	for i, sp := range specs {
 		if inCycle[i] {
 			sp.DeclError = "체크섬 선언 간 순환 의존(상호 참조)이 감지되어 검사/복구를 차단합니다"
 		} else if conflictField[i] && sp.DeclError == "" {
 			sp.DeclError = "동일하거나 겹치는 오프셋에 중복된 체크섬 필드가 선언되어 복구를 차단합니다"
 		}
-		entries[i] = EvaluateSpec(r, size, sp)
+		entries[i] = evaluateSpecWithBuf(r, size, sp, streamBuf)
 	}
+
+	// 3. Acyclic (DAG) nested checksum annotation:
+	// Outer checksums covering a repairable inner checksum remain repairable because ApplyRepairs
+	// topologically sorts (inner -> outer) and cascade-recomputes outer digests over an overlay reader.
+	depMemo := make([]string, n)
+	depVisited := make([]bool, n)
+	var findRepairableDep func(u int) string
+	findRepairableDep = func(u int) string {
+		if depVisited[u] {
+			return depMemo[u]
+		}
+		depVisited[u] = true
+		if inCycle[u] {
+			return ""
+		}
+		for _, v := range adj[u] {
+			if inCycle[v] {
+				continue
+			}
+			if entries[v].CanRepair {
+				depMemo[u] = entries[v].Path
+				return depMemo[u]
+			}
+			if sub := findRepairableDep(v); sub != "" {
+				depMemo[u] = sub
+				return sub
+			}
+		}
+		return ""
+	}
+	for i := 0; i < n; i++ {
+		if !entries[i].CanRepair || inCycle[i] {
+			continue
+		}
+		if innerPath := findRepairableDep(i); innerPath != "" {
+			entries[i].Reason += fmt.Sprintf(" (하위 '%s' 포함 — 동시 선택 시 내측→외측 자동 위상 정렬 복구)", innerPath)
+		}
+	}
+
 	return entries
 }
 
@@ -396,30 +461,68 @@ func spansOverlap(aOff, aLen, bOff, bLen int64) bool {
 	return aOff-bOff < bLen
 }
 
+// detectCycles identifies all nodes participating in any directed cycle in O(N+E) using Tarjan's SCC algorithm.
 func detectCycles(n int, adj [][]int) []bool {
 	inCycle := make([]bool, n)
-	// For each node, check if it can reach itself via DFS
-	for start := 0; start < n; start++ {
-		visited := make([]bool, n)
-		stack := append([]int(nil), adj[start]...)
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if cur == start {
-				inCycle[start] = true
-				break
+	indices := make([]int, n)
+	lowlink := make([]int, n)
+	onStack := make([]bool, n)
+	for i := range indices {
+		indices[i] = -1
+	}
+	index := 0
+	stack := make([]int, 0, n)
+
+	var strongConnect func(v int)
+	strongConnect = func(v int) {
+		indices[v] = index
+		lowlink[v] = index
+		index++
+		stack = append(stack, v)
+		onStack[v] = true
+
+		for _, w := range adj[v] {
+			if w == v {
+				inCycle[v] = true
 			}
-			if visited[cur] {
-				continue
+			if indices[w] == -1 {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] {
+				if indices[w] < lowlink[v] {
+					lowlink[v] = indices[w]
+				}
 			}
-			visited[cur] = true
-			stack = append(stack, adj[cur]...)
+		}
+
+		if lowlink[v] == indices[v] {
+			sccStart := len(stack) - 1
+			for sccStart >= 0 && stack[sccStart] != v {
+				sccStart--
+			}
+			scc := stack[sccStart:]
+			stack = stack[:sccStart]
+			for _, u := range scc {
+				onStack[u] = false
+				if len(scc) > 1 {
+					inCycle[u] = true
+				}
+			}
+		}
+	}
+
+	for v := 0; v < n; v++ {
+		if indices[v] == -1 {
+			strongConnect(v)
 		}
 	}
 	return inCycle
 }
 
 // BuildPatchOps converts user-selected repairable entries into atomic BinaryBuffer patch operations.
+// Multi-target entries are validated all-or-nothing so partial LFH/CD/DD repairs are never emitted.
 func BuildPatchOps(entries []Entry, selected []bool) []buffer.PatchOp {
 	ops := make([]buffer.PatchOp, 0, len(entries))
 	for i, e := range entries {
@@ -430,10 +533,17 @@ func BuildPatchOps(entries []Entry, selected []bool) []buffer.PatchOp {
 			continue
 		}
 		if len(e.Targets) > 0 {
+			allValid := true
 			for _, t := range e.Targets {
 				if t.Offset < 0 || t.Offset > int64(math.MaxInt) || t.Length != len(e.ExpectedBytes) {
-					continue
+					allValid = false
+					break
 				}
+			}
+			if !allValid {
+				continue
+			}
+			for _, t := range e.Targets {
 				cp := make([]byte, len(e.ExpectedBytes))
 				copy(cp, e.ExpectedBytes)
 				ops = append(ops, buffer.PatchOp{
@@ -456,7 +566,97 @@ func BuildPatchOps(entries []Entry, selected []bool) []buffer.PatchOp {
 	return ops
 }
 
+type overlayReaderAt struct {
+	base io.ReaderAt
+	ops  []buffer.PatchOp
+}
+
+func (o *overlayReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := o.base.ReadAt(p, off)
+	if n > 0 && len(o.ops) > 0 {
+		readEnd := off + int64(n)
+		for _, op := range o.ops {
+			opStart := int64(op.Offset)
+			opEnd := opStart + int64(len(op.Data))
+			if opEnd <= off || opStart >= readEnd {
+				continue
+			}
+			lo := off
+			if opStart > lo {
+				lo = opStart
+			}
+			hi := readEnd
+			if opEnd < hi {
+				hi = opEnd
+			}
+			copy(p[lo-off:hi-off], op.Data[lo-opStart:hi-opStart])
+		}
+	}
+	return n, err
+}
+
+func recomputeEntryOverReader(r io.ReaderAt, size int64, e Entry, streamBuf []byte) ([]byte, error) {
+	if e.spec != nil {
+		re := evaluateSpecWithBuf(r, size, *e.spec, streamBuf)
+		if re.Status == StatusError || re.Status == StatusUnsupported || len(re.ExpectedBytes) == 0 {
+			return nil, fmt.Errorf("연쇄 체크섬 '%s' 재계산 실패: %s", e.Path, re.Reason)
+		}
+		return re.ExpectedBytes, nil
+	}
+	if e.Format == "PE" && e.Path == "PE.OptionalHeader.CheckSum" {
+		rep := inspectPE(r, size)
+		for _, peEnt := range rep.Entries {
+			if peEnt.Path == e.Path && len(peEnt.ExpectedBytes) > 0 {
+				return peEnt.ExpectedBytes, nil
+			}
+		}
+		return nil, fmt.Errorf("연쇄 PE 체크섬 '%s' 재계산 실패", e.Path)
+	}
+	if e.Format == "PNG" && e.RangeLength > 0 {
+		h := crc32.NewIEEE()
+		if err := streamRangeIntoHashWithBuf(r, h, e.RangeOffset, e.RangeLength, false, 0, 0, streamBuf); err != nil {
+			return nil, fmt.Errorf("연쇄 PNG 체크섬 '%s' 재계산 실패: %w", e.Path, err)
+		}
+		return h.Sum(nil), nil
+	}
+	return nil, fmt.Errorf("체크섬 '%s'의 연쇄 재계산 메타데이터가 없어 동시 복구를 차단합니다", e.Path)
+}
+
+func entryToPatchOps(e Entry, expected []byte) []buffer.PatchOp {
+	if len(expected) == 0 {
+		return nil
+	}
+	if len(e.Targets) > 0 {
+		for _, t := range e.Targets {
+			if t.Offset < 0 || t.Offset > int64(math.MaxInt) || t.Length != len(expected) {
+				return nil
+			}
+		}
+		ops := make([]buffer.PatchOp, 0, len(e.Targets))
+		for _, t := range e.Targets {
+			cp := make([]byte, len(expected))
+			copy(cp, expected)
+			ops = append(ops, buffer.PatchOp{
+				Offset: int(t.Offset),
+				Data:   cp,
+			})
+		}
+		return ops
+	}
+	if e.FieldOffset < 0 || e.FieldOffset > int64(math.MaxInt) {
+		return nil
+	}
+	cp := make([]byte, len(expected))
+	copy(cp, expected)
+	return []buffer.PatchOp{{
+		Offset: int(e.FieldOffset),
+		Data:   cp,
+	}}
+}
+
 // ApplyRepairs applies only the user-selected repairable checksum entries in a single Undo batch.
+// Acyclic nested (DAG) checksum dependencies among selected entries are automatically topologically
+// sorted (inner -> outer) and cascade-recomputed over a zero-copy streaming overlay reader.
 // Never saves to disk automatically.
 func ApplyRepairs(buf *buffer.BinaryBuffer, entries []Entry, selected []bool) (int, error) {
 	if buf == nil {
@@ -465,14 +665,224 @@ func ApplyRepairs(buf *buffer.BinaryBuffer, entries []Entry, selected []bool) (i
 	if buf.ReadOnly {
 		return 0, errors.New("읽기 전용 버퍼에는 체크섬을 복구할 수 없습니다")
 	}
-	ops := BuildPatchOps(entries, selected)
-	if len(ops) == 0 {
+
+	var selEntries []Entry
+	for i, e := range entries {
+		if i < len(selected) && selected[i] && e.CanRepair && e.Status == StatusMismatch && len(e.ExpectedBytes) > 0 {
+			selEntries = append(selEntries, e)
+		}
+	}
+	if len(selEntries) == 0 {
 		return 0, errors.New("적용할 수 있는 선택된 체크섬 항목이 없습니다")
 	}
-	if !buf.WriteBatch(ops, fmt.Sprintf("체크섬 자동 복구 (%d건)", len(ops))) {
+
+	finalOps, err := buildCascadedOps(buf, nil, int64(buf.Len()), selEntries)
+	if err != nil {
+		return 0, err
+	}
+	if len(finalOps) == 0 {
+		return 0, errors.New("적용할 수 있는 선택된 체크섬 항목이 없습니다")
+	}
+	if !buf.WriteBatch(finalOps, fmt.Sprintf("체크섬 자동 복구 (%d건)", len(finalOps))) {
 		return 0, errors.New("버퍼 트랜잭션 적용 실패 (오프셋 범위 초과 또는 변경 없음)")
 	}
-	return len(ops), nil
+	return len(finalOps), nil
+}
+
+func entryTargetSpans(e Entry) [][2]int64 {
+	if len(e.Targets) > 0 {
+		out := make([][2]int64, 0, len(e.Targets))
+		for _, t := range e.Targets {
+			out = append(out, [2]int64{t.Offset, int64(t.Length)})
+		}
+		return out
+	}
+	return [][2]int64{{e.FieldOffset, int64(len(e.ExpectedBytes))}}
+}
+
+// buildCascadedOps orders selEntries topologically (inner -> outer DAG), detects overlaps or cycles,
+// and recomputes dependent entries over a zero-copy overlayReaderAt seeded with baseOps.
+func buildCascadedOps(base io.ReaderAt, baseOps []buffer.PatchOp, bufSize int64, selEntries []Entry) ([]buffer.PatchOp, error) {
+	m := len(selEntries)
+	if m == 0 {
+		return nil, nil
+	}
+	dependents := make([][]int, m) // j -> list of outer i that depend on j
+	indeg := make([]int, m)        // number of inner j that i depends on
+	hasDep := make([]bool, m)
+
+	for i := 0; i < m; i++ {
+		tI := entryTargetSpans(selEntries[i])
+		for j := 0; j < m; j++ {
+			if i == j {
+				continue
+			}
+			tJ := entryTargetSpans(selEntries[j])
+			for _, a := range tI {
+				for _, b := range tJ {
+					if spansOverlap(a[0], a[1], b[0], b[1]) {
+						return nil, fmt.Errorf("선택된 체크섬 항목('%s' / '%s')의 기록 오프셋이 서로 겹쳐 적용을 차단합니다", selEntries[i].Path, selEntries[j].Path)
+					}
+				}
+			}
+			if selEntries[i].RangeLength > 0 {
+				depends := false
+				for _, b := range tJ {
+					if spansOverlap(selEntries[i].RangeOffset, selEntries[i].RangeLength, b[0], b[1]) {
+						depends = true
+						break
+					}
+				}
+				if depends {
+					dependents[j] = append(dependents[j], i)
+					indeg[i]++
+					hasDep[i] = true
+				}
+			}
+		}
+	}
+
+	queue := make([]int, 0, m)
+	for i := 0; i < m; i++ {
+		if indeg[i] == 0 {
+			queue = append(queue, i)
+		}
+	}
+	order := make([]int, 0, m)
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		order = append(order, u)
+		for _, v := range dependents[u] {
+			indeg[v]--
+			if indeg[v] == 0 {
+				queue = append(queue, v)
+			}
+		}
+	}
+	if len(order) != m {
+		return nil, errors.New("선택된 체크섬 항목 간 순환 의존이 감지되어 동시 복구를 차단합니다")
+	}
+
+	overlay := &overlayReaderAt{base: base}
+	if len(baseOps) > 0 {
+		overlay.ops = append(overlay.ops, baseOps...)
+	}
+	var streamBuf []byte
+	finalOps := make([]buffer.PatchOp, 0, m)
+
+	for _, idx := range order {
+		e := selEntries[idx]
+		exp := e.ExpectedBytes
+		if hasDep[idx] {
+			if streamBuf == nil {
+				streamBuf = make([]byte, streamBufSize)
+			}
+			recomputed, err := recomputeEntryOverReader(overlay, bufSize, e, streamBuf)
+			if err != nil {
+				return nil, err
+			}
+			exp = recomputed
+		}
+		eOps := entryToPatchOps(e, exp)
+		if len(eOps) == 0 {
+			continue
+		}
+		finalOps = append(finalOps, eOps...)
+		overlay.ops = append(overlay.ops, eOps...)
+	}
+	return finalOps, nil
+}
+
+// ApplyEditWithCascade applies primaryOps (e.g., an inline template field edit) and automatically
+// recomputes any affected built-in (PNG/PE/ZIP) and custom-template checksums over a zero-copy
+// post-edit overlay, committing all bytes in a single BinaryBuffer.WriteBatch (single Undo/Redo).
+func ApplyEditWithCascade(
+	buf *buffer.BinaryBuffer,
+	primaryOps []buffer.PatchOp,
+	templateSpecs []ChecksumSpec,
+	opts InspectOptions,
+	desc string,
+) (repairedPaths []string, skippedReasons []string, applied bool, err error) {
+	if buf == nil {
+		return nil, nil, false, errors.New("대상 버퍼가 비어 있습니다")
+	}
+	if buf.ReadOnly {
+		return nil, nil, false, errors.New("읽기 전용 버퍼는 수정할 수 없습니다")
+	}
+	if len(primaryOps) == 0 {
+		return nil, nil, false, errors.New("적용할 수정 데이터가 없습니다")
+	}
+	bufLen := buf.Len()
+	for _, op := range primaryOps {
+		if op.Offset < 0 || len(op.Data) == 0 || op.Offset+len(op.Data) > bufLen {
+			return nil, nil, false, fmt.Errorf("수정 범위(0x%X, %dB)가 버퍼 크기(%dB)를 벗어났습니다", op.Offset, len(op.Data), bufLen)
+		}
+	}
+
+	size := int64(bufLen)
+	overlay := &overlayReaderAt{base: buf, ops: append([]buffer.PatchOp(nil), primaryOps...)}
+	opts = SanitizeInspectOptions(opts)
+
+	// Evaluate built-in and custom-template checksums against the post-edit overlay.
+	var candidates []Entry
+	builtinRep := InspectWithOptions(overlay, size, opts)
+	candidates = append(candidates, builtinRep.Entries...)
+	if len(templateSpecs) > 0 {
+		candidates = append(candidates, EvaluateTemplateSpecs(overlay, size, templateSpecs)...)
+	}
+
+	overlapsPrimary := func(e Entry) bool {
+		for _, span := range entryTargetSpans(e) {
+			for _, op := range primaryOps {
+				if spansOverlap(span[0], span[1], int64(op.Offset), int64(len(op.Data))) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var toRepair []Entry
+	for _, e := range candidates {
+		if e.Status != StatusMismatch {
+			continue
+		}
+		// Never overwrite a checksum field that the user explicitly edited directly.
+		if overlapsPrimary(e) {
+			continue
+		}
+		if e.CanRepair {
+			toRepair = append(toRepair, e)
+		} else if e.Reason != "" {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%s: %s", e.Path, e.Reason))
+		}
+	}
+
+	var cascadeOps []buffer.PatchOp
+	if len(toRepair) > 0 {
+		cOps, cerr := buildCascadedOps(buf, primaryOps, size, toRepair)
+		if cerr != nil {
+			// If cascaded checksums have a cycle/conflict, still apply the primary edit safely and report why auto-checksum skipped.
+			skippedReasons = append(skippedReasons, cerr.Error())
+		} else {
+			cascadeOps = cOps
+			for _, e := range toRepair {
+				repairedPaths = append(repairedPaths, e.Path)
+			}
+		}
+	}
+
+	allOps := make([]buffer.PatchOp, 0, len(primaryOps)+len(cascadeOps))
+	allOps = append(allOps, primaryOps...)
+	allOps = append(allOps, cascadeOps...)
+	if desc == "" {
+		desc = "템플릿 필드 편집"
+	}
+	if !buf.WriteBatch(allOps, desc) {
+		return nil, skippedReasons, false, nil
+	}
+	return repairedPaths, skippedReasons, true, nil
 }
 
 // --- PNG Inspector (Chunk CRC-32 IEEE over Type + Data, excluding CRC field itself) ---
@@ -482,8 +892,12 @@ func inspectPNG(r io.ReaderAt, size int64) Report {
 	off := int64(8)
 	var hdr [8]byte
 	var crcBuf [4]byte
+	streamBuf := make([]byte, streamBufSize)
+	sawIEND := false
+	stoppedWithErr := false
+	idx := 0
 
-	for idx := 0; off < size && idx < maxPNGChunks; idx++ {
+	for ; off < size && idx < maxPNGChunks; idx++ {
 		if size-off < 12 {
 			rep.Entries = append(rep.Entries, Entry{
 				ID:          fmt.Sprintf("png_trunc_%d", idx),
@@ -494,10 +908,12 @@ func inspectPNG(r io.ReaderAt, size int64) Report {
 				Status:      StatusError,
 				Reason:      fmt.Sprintf("오프셋 0x%X에서 청크 헤더가 잘렸습니다 (남은 크기 %d B < 12 B)", off, size-off),
 			})
+			stoppedWithErr = true
 			break
 		}
 		if err := readFullAt(r, hdr[:], off); err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("PNG 청크[%d] 읽기 실패: %v", idx, err))
+			stoppedWithErr = true
 			break
 		}
 		chunkLen := int64(binary.BigEndian.Uint32(hdr[0:4]))
@@ -513,6 +929,7 @@ func inspectPNG(r io.ReaderAt, size int64) Report {
 				Status:      StatusError,
 				Reason:      fmt.Sprintf("손상된 청크 길이(%d B) — 파일 범위(0x%X) 초과", chunkLen, size),
 			})
+			stoppedWithErr = true
 			break
 		}
 
@@ -528,12 +945,13 @@ func inspectPNG(r io.ReaderAt, size int64) Report {
 				Status:      StatusError,
 				Reason:      "CRC 필드 읽기 실패: " + err.Error(),
 			})
+			stoppedWithErr = true
 			break
 		}
 
 		// PNG CRC-32 covers [off+4, off+8+chunkLen): Chunk Type (4B) + Chunk Data (chunkLen B), excluding CRC itself.
 		h := crc32.NewIEEE()
-		if err := streamRangeIntoHash(r, h, off+4, 4+chunkLen, false, 0, 0); err != nil {
+		if err := streamRangeIntoHashWithBuf(r, h, off+4, 4+chunkLen, false, 0, 0, streamBuf); err != nil {
 			rep.Entries = append(rep.Entries, Entry{
 				ID:          fmt.Sprintf("png_hasherr_%d", idx),
 				Format:      "PNG",
@@ -544,6 +962,7 @@ func inspectPNG(r io.ReaderAt, size int64) Report {
 				Status:      StatusError,
 				Reason:      "CRC 스트리밍 계산 실패: " + err.Error(),
 			})
+			stoppedWithErr = true
 			break
 		}
 
@@ -576,7 +995,15 @@ func inspectPNG(r io.ReaderAt, size int64) Report {
 
 		off += 12 + chunkLen
 		if chunkType == "IEND" {
+			sawIEND = true
 			break
+		}
+	}
+	if !sawIEND && !stoppedWithErr {
+		if idx >= maxPNGChunks && off < size {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("PNG 청크 수가 상한(%d)을 초과해 일부 청크만 검사했습니다.", maxPNGChunks))
+		} else {
+			rep.Warnings = append(rep.Warnings, "PNG 스트림이 IEND 청크 없이 종료되었습니다 (파일 절단 가능성).")
 		}
 	}
 	return rep
@@ -861,10 +1288,20 @@ func readFullAt(r io.ReaderAt, dst []byte, off int64) error {
 }
 
 func streamRangeIntoHash(r io.ReaderAt, h hash.Hash, start, length int64, excludeSelf bool, selfOff, selfLen int64) error {
+	return streamRangeIntoHashWithBuf(r, h, start, length, excludeSelf, selfOff, selfLen, nil)
+}
+
+func streamRangeIntoHashWithBuf(r io.ReaderAt, h hash.Hash, start, length int64, excludeSelf bool, selfOff, selfLen int64, buf []byte) error {
 	if length <= 0 {
 		return nil
 	}
-	buf := make([]byte, streamBufSize)
+	if len(buf) == 0 {
+		alloc := int64(streamBufSize)
+		if length < alloc {
+			alloc = length
+		}
+		buf = make([]byte, alloc)
+	}
 	pos := start
 	end := start + length
 	for pos < end {

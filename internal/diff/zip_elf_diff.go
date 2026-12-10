@@ -2,6 +2,7 @@ package diff
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -75,13 +76,14 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 
 	addNode := func(path, key, typ, val string, off, length int64, raw []byte) {
 		nodes = append(nodes, StructNode{
-			Path:     path,
-			Key:      key,
-			TypeName: typ,
-			Value:    val,
-			Offset:   off,
-			Length:   length,
-			RawHash:  crc32.ChecksumIEEE(raw),
+			Path:      path,
+			Key:       key,
+			TypeName:  typ,
+			Value:     val,
+			Offset:    off,
+			Length:    length,
+			RawHash:   crc32.ChecksumIEEE(raw),
+			RawSHA256: sha256.Sum256(raw),
 		})
 	}
 
@@ -127,9 +129,10 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 	cdEnd := cdOffset + cdSize
 	nameOcc := make(map[string]int, limit)
 	var cdHdr [46]byte
+	var streamBuf []byte
 
 	for i := uint64(0); i < limit; i++ {
-		if pos+46 > cdEnd || pos+46 > uint64(size) {
+		if cdEnd-pos < 46 || uint64(size)-pos < 46 {
 			partial = true
 			warnings = append(warnings, fmt.Sprintf("Central Directory 엔트리[%d]가 잘렸습니다", i))
 			break
@@ -151,7 +154,7 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 		lhOff := uint64(binary.LittleEndian.Uint32(cdHdr[42:46]))
 
 		recSize := 46 + nameLen + extraLen + commentLen
-		if pos+recSize > cdEnd || pos+recSize > uint64(size) {
+		if recSize > cdEnd-pos || recSize > uint64(size)-pos {
 			partial = true
 			warnings = append(warnings, fmt.Sprintf("CD 엔트리[%d] 레코드가 잘렸습니다", i))
 			break
@@ -169,20 +172,28 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 		}
 
 		// Parse ZIP64 extra field if needed (extraLen is uint16, max 65535 bytes)
-		if extraLen > 0 && (comp == 0xFFFFFFFF || uncomp == 0xFFFFFFFF || lhOff == 0xFFFFFFFF) {
-			exBuf := make([]byte, extraLen)
-			if err := readFullAt(r, exBuf, int64(pos+46+nameLen)); err == nil {
-				if u, c, l, ok := parseZIP64ExtraDiff(exBuf, uncomp == 0xFFFFFFFF, comp == 0xFFFFFFFF, lhOff == 0xFFFFFFFF); ok {
-					if uncomp == 0xFFFFFFFF {
-						uncomp = u
-					}
-					if comp == 0xFFFFFFFF {
-						comp = c
-					}
-					if lhOff == 0xFFFFFFFF {
-						lhOff = l
+		if comp == 0xFFFFFFFF || uncomp == 0xFFFFFFFF || lhOff == 0xFFFFFFFF {
+			z64Parsed := false
+			if extraLen > 0 {
+				exBuf := make([]byte, extraLen)
+				if err := readFullAt(r, exBuf, int64(pos+46+nameLen)); err == nil {
+					if u, c, l, ok := parseZIP64ExtraDiff(exBuf, uncomp == 0xFFFFFFFF, comp == 0xFFFFFFFF, lhOff == 0xFFFFFFFF); ok {
+						z64Parsed = true
+						if uncomp == 0xFFFFFFFF {
+							uncomp = u
+						}
+						if comp == 0xFFFFFFFF {
+							comp = c
+						}
+						if lhOff == 0xFFFFFFFF {
+							lhOff = l
+						}
 					}
 				}
+			}
+			if !z64Parsed {
+				partial = true
+				warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s'의 ZIP64 Extra Field 해석에 실패했습니다", normName))
 			}
 		}
 
@@ -193,13 +204,14 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 			id = fmt.Sprintf("%s#%d", normName, occ)
 		}
 		prefix := fmt.Sprintf("ZIP.Entry[%s]", id)
+		keyPrefix := fmt.Sprintf("ZIP.Entry[%q#%d]", normName, occ)
 
-		addNode(prefix+".CD.Flags", prefix+".CD.Flags", "uint16", fmt.Sprintf("0x%04X", flags), int64(pos+8), 2, cdHdr[8:10])
-		addNode(prefix+".CD.Method", prefix+".CD.Method", "uint16", fmt.Sprintf("%d", method), int64(pos+10), 2, cdHdr[10:12])
-		addNode(prefix+".CD.CRC32", prefix+".CD.CRC32", "uint32", fmt.Sprintf("0x%08X", crcVal), int64(pos+16), 4, cdHdr[16:20])
-		addNode(prefix+".CD.CompressedSize", prefix+".CD.CompressedSize", "uint64", fmt.Sprintf("%d B", comp), int64(pos+20), 4, cdHdr[20:24])
-		addNode(prefix+".CD.UncompressedSize", prefix+".CD.UncompressedSize", "uint64", fmt.Sprintf("%d B", uncomp), int64(pos+24), 4, cdHdr[24:28])
-		addNode(prefix+".CD.LocalHeaderOffset", prefix+".CD.LocalHeaderOffset", "uint64", fmt.Sprintf("0x%X", lhOff), int64(pos+42), 4, cdHdr[42:46])
+		addNode(prefix+".CD.Flags", keyPrefix+".CD.Flags", "uint16", fmt.Sprintf("0x%04X", flags), int64(pos+8), 2, cdHdr[8:10])
+		addNode(prefix+".CD.Method", keyPrefix+".CD.Method", "uint16", fmt.Sprintf("%d", method), int64(pos+10), 2, cdHdr[10:12])
+		addNode(prefix+".CD.CRC32", keyPrefix+".CD.CRC32", "uint32", fmt.Sprintf("0x%08X", crcVal), int64(pos+16), 4, cdHdr[16:20])
+		addNode(prefix+".CD.CompressedSize", keyPrefix+".CD.CompressedSize", "uint64", fmt.Sprintf("%d B", comp), int64(pos+20), 4, cdHdr[20:24])
+		addNode(prefix+".CD.UncompressedSize", keyPrefix+".CD.UncompressedSize", "uint64", fmt.Sprintf("%d B", uncomp), int64(pos+24), 4, cdHdr[24:28])
+		addNode(prefix+".CD.LocalHeaderOffset", keyPrefix+".CD.LocalHeaderOffset", "uint64", fmt.Sprintf("0x%X", lhOff), int64(pos+42), 4, cdHdr[42:46])
 
 		// Corresponding Local File Header & Payload Range & Optional Data Descriptor
 		if lhOff <= uint64(size) && uint64(size)-lhOff >= 30 {
@@ -208,33 +220,58 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 				lhNameLen := uint64(binary.LittleEndian.Uint16(lfh[26:28]))
 				lhExtraLen := uint64(binary.LittleEndian.Uint16(lfh[28:30]))
 				lhCRC := binary.LittleEndian.Uint32(lfh[14:18])
-				addNode(prefix+".LFH.CRC32", prefix+".LFH.CRC32", "uint32", fmt.Sprintf("0x%08X", lhCRC), int64(lhOff+14), 4, lfh[14:18])
+				addNode(prefix+".LFH.CRC32", keyPrefix+".LFH.CRC32", "uint32", fmt.Sprintf("0x%08X", lhCRC), int64(lhOff+14), 4, lfh[14:18])
 
-				dataOff := lhOff + 30 + lhNameLen + lhExtraLen
-				if dataOff <= uint64(size) && comp <= uint64(size)-dataOff {
-					dataHash, derr := streamCRC32(r, int64(dataOff), int64(comp))
-					if derr == nil {
-						nodes = append(nodes, StructNode{
-							Path:     prefix + ".Data",
-							Key:      prefix + ".Data",
-							TypeName: "ZIP_Payload",
-							Value:    fmt.Sprintf("%d B (RawCRC 0x%08X)", comp, dataHash),
-							Offset:   int64(dataOff),
-							Length:   int64(comp),
-							RawHash:  dataHash,
-						})
-					}
-					// Optional Data Descriptor (Bit 3)
-					if (flags & 0x0008) != 0 {
-						ddOff := int64(dataOff + comp)
-						if ddLen, ddCRCOff, ddCRCVal, ok := probeZIPDataDescriptorDiff(r, size, ddOff, comp, uncomp, isZIP64); ok {
-							var cBuf [4]byte
-							binary.LittleEndian.PutUint32(cBuf[:], ddCRCVal)
-							addNode(prefix+".DataDescriptor.CRC32", prefix+".DataDescriptor.CRC32", "uint32", fmt.Sprintf("0x%08X (%d B DD)", ddCRCVal, ddLen), ddCRCOff, 4, cBuf[:])
+				hdrTotal := 30 + lhNameLen + lhExtraLen
+				if hdrTotal <= uint64(size)-lhOff {
+					dataOff := lhOff + hdrTotal
+					if comp <= uint64(size)-dataOff {
+						if streamBuf == nil {
+							streamBuf = make([]byte, structStreamBufSize)
 						}
+						dataHash, dataSHA, derr := streamHashesWithBuf(r, int64(dataOff), int64(comp), streamBuf)
+						if derr == nil {
+							nodes = append(nodes, StructNode{
+								Path:      prefix + ".Data",
+								Key:       keyPrefix + ".Data",
+								TypeName:  "ZIP_Payload",
+								Value:     fmt.Sprintf("%d B (RawCRC 0x%08X)", comp, dataHash),
+								Offset:    int64(dataOff),
+								Length:    int64(comp),
+								RawHash:   dataHash,
+								RawSHA256: dataSHA,
+							})
+						} else {
+							partial = true
+							warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s' 페이로드 해시 실패: %v", id, derr))
+						}
+						// Optional Data Descriptor (Bit 3)
+						if (flags & 0x0008) != 0 {
+							ddOff := int64(dataOff + comp)
+							if ddLen, ddCRCOff, ddCRCVal, ok := probeZIPDataDescriptorDiff(r, size, ddOff, comp, uncomp, isZIP64); ok {
+								var cBuf [4]byte
+								binary.LittleEndian.PutUint32(cBuf[:], ddCRCVal)
+								addNode(prefix+".DataDescriptor.CRC32", keyPrefix+".DataDescriptor.CRC32", "uint32", fmt.Sprintf("0x%08X (%d B DD)", ddCRCVal, ddLen), ddCRCOff, 4, cBuf[:])
+							} else {
+								partial = true
+								warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s'의 Data Descriptor를 오프셋 0x%X에서 확인하지 못했습니다", id, ddOff))
+							}
+						}
+					} else {
+						partial = true
+						warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s' 페이로드 범위가 파일 크기를 초과했습니다", id))
 					}
+				} else {
+					partial = true
+					warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s' LFH 헤더가 파일 끝에서 잘렸습니다", id))
 				}
+			} else {
+				partial = true
+				warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s'의 Local File Header(0x%X)가 손상되었습니다", id, lhOff))
 			}
+		} else {
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("ZIP 엔트리 '%s'의 LFH 오프셋(0x%X)이 파일 범위를 벗어났습니다", id, lhOff))
 		}
 
 		pos += recSize
@@ -245,10 +282,19 @@ func (zipAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 
 func normalizeZIPDiffPath(p string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	for strings.HasPrefix(s, "./") {
-		s = s[2:]
+	for {
+		if strings.HasPrefix(s, "./") {
+			s = s[2:]
+		} else if strings.HasPrefix(s, "/") {
+			s = s[1:]
+		} else {
+			break
+		}
 	}
-	return strings.TrimPrefix(s, "/")
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	return s
 }
 
 func parseZIP64ExtraDiff(extra []byte, needU, needC, needL bool) (uint64, uint64, uint64, bool) {
@@ -397,13 +443,14 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 
 	addNode := func(path, key, typ, val string, off, length int64, raw []byte) {
 		nodes = append(nodes, StructNode{
-			Path:     path,
-			Key:      key,
-			TypeName: typ,
-			Value:    val,
-			Offset:   off,
-			Length:   length,
-			RawHash:  crc32.ChecksumIEEE(raw),
+			Path:      path,
+			Key:       key,
+			TypeName:  typ,
+			Value:     val,
+			Offset:    off,
+			Length:    length,
+			RawHash:   crc32.ChecksumIEEE(raw),
+			RawSHA256: sha256.Sum256(raw),
 		})
 	}
 
@@ -467,12 +514,13 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 			phBuf := make([]byte, ePHEntSize)
 			typeOcc := make(map[string]int, phCount)
 			for i := 0; i < phCount; i++ {
-				po := ePHOff + uint64(i)*uint64(ePHEntSize)
-				if po > uint64(size) || uint64(size)-po < uint64(ePHEntSize) {
+				delta := uint64(i) * uint64(ePHEntSize)
+				if ePHOff > uint64(size) || delta > uint64(size)-ePHOff || uint64(size)-ePHOff-delta < uint64(ePHEntSize) {
 					partial = true
 					warnings = append(warnings, fmt.Sprintf("ProgramHeader[%d]가 파일 끝에서 잘렸습니다", i))
 					break
 				}
+				po := ePHOff + delta
 				if err := readFullAt(r, phBuf, int64(po)); err != nil {
 					partial = true
 					break
@@ -522,11 +570,12 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 				warnings = append(warnings, fmt.Sprintf("Section Header 수(%d)가 상한을 초과해 일부만 비교합니다", eSHNum))
 			}
 
-			// Try reading .shstrtab safely
+			// Try reading .shstrtab safely (with uint64 overflow guard)
 			var shstrtab []byte
 			if int(eSHStrNdx) < int(eSHNum) {
-				strShOff := eSHOff + uint64(eSHStrNdx)*uint64(eSHEntSize)
-				if strShOff <= uint64(size) && uint64(size)-strShOff >= uint64(eSHEntSize) {
+				strDelta := uint64(eSHStrNdx) * uint64(eSHEntSize)
+				if eSHOff <= uint64(size) && strDelta <= uint64(size)-eSHOff && uint64(size)-eSHOff-strDelta >= uint64(eSHEntSize) {
+					strShOff := eSHOff + strDelta
 					tmpSH := make([]byte, eSHEntSize)
 					if err := readFullAt(r, tmpSH, int64(strShOff)); err == nil {
 						var stOff, stSz uint64
@@ -554,13 +603,15 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 			shBuf := make([]byte, eSHEntSize)
 			nameOcc := make(map[string]int, shCount)
 			secMetas := make([]elfSecMeta, 0, shCount)
+			var streamBuf []byte
 			for i := 0; i < shCount; i++ {
-				so := eSHOff + uint64(i)*uint64(eSHEntSize)
-				if so > uint64(size) || uint64(size)-so < uint64(eSHEntSize) {
+				sDelta := uint64(i) * uint64(eSHEntSize)
+				if eSHOff > uint64(size) || sDelta > uint64(size)-eSHOff || uint64(size)-eSHOff-sDelta < uint64(eSHEntSize) {
 					partial = true
 					warnings = append(warnings, fmt.Sprintf("SectionHeader[%d]가 파일 끝에서 잘렸습니다", i))
 					break
 				}
+				so := eSHOff + sDelta
 				if err := readFullAt(r, shBuf, int64(so)); err != nil {
 					partial = true
 					break
@@ -602,6 +653,7 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 					secID = fmt.Sprintf("%s#%d", secName, occ)
 				}
 				prefix := fmt.Sprintf("ELF.Section[%s]", secID)
+				keyPrefix := fmt.Sprintf("ELF.Section[%q#%d]", secName, occ)
 
 				secMetas = append(secMetas, elfSecMeta{
 					index:   i,
@@ -614,11 +666,31 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 					entSize: shEntSize,
 				})
 
-				addNode(prefix+".Header", prefix+".Header", "Elf_Shdr",
+				addNode(prefix+".Header", keyPrefix+".Header", "Elf_Shdr",
 					fmt.Sprintf("Type:0x%X Addr:0x%X Off:0x%X Size:%d B Flg:0x%X", shType, shAddr, shOffset, shSize, shFlags),
 					int64(so), int64(eSHEntSize), shBuf)
-				addNode(prefix+".Offset", prefix+".Offset", "Off", fmt.Sprintf("0x%X", shOffset), offFieldOff, addrSz, shBuf[offFieldOff-int64(so):offFieldOff-int64(so)+addrSz])
-				addNode(prefix+".Size", prefix+".Size", "Size", fmt.Sprintf("%d B (0x%X)", shSize, shSize), szFieldOff, addrSz, shBuf[szFieldOff-int64(so):szFieldOff-int64(so)+addrSz])
+				addNode(prefix+".Offset", keyPrefix+".Offset", "Off", fmt.Sprintf("0x%X", shOffset), offFieldOff, addrSz, shBuf[offFieldOff-int64(so):offFieldOff-int64(so)+addrSz])
+				addNode(prefix+".Size", keyPrefix+".Size", "Size", fmt.Sprintf("%d B (0x%X)", shSize, shSize), szFieldOff, addrSz, shBuf[szFieldOff-int64(so):szFieldOff-int64(so)+addrSz])
+
+				// Hash file-backed section payload (excluding SHT_NULL=0 and SHT_NOBITS=8)
+				if shType != 0 && shType != 8 && shSize > 0 && shOffset <= uint64(size) && shSize <= uint64(size)-shOffset {
+					if streamBuf == nil {
+						streamBuf = make([]byte, structStreamBufSize)
+					}
+					dCRC, dSHA, herr := streamHashesWithBuf(r, int64(shOffset), int64(shSize), streamBuf)
+					if herr == nil {
+						nodes = append(nodes, StructNode{
+							Path:      prefix + ".Data",
+							Key:       keyPrefix + ".Data",
+							TypeName:  "ELF_SectionData",
+							Value:     fmt.Sprintf("%d B (CRC 0x%08X)", shSize, dCRC),
+							Offset:    int64(shOffset),
+							Length:    int64(shSize),
+							RawHash:   dCRC,
+							RawSHA256: dSHA,
+						})
+					}
+				}
 			}
 
 			// 3. Symbol Tables (SHT_SYMTAB, SHT_DYNSYM) & Relocations (SHT_REL, SHT_RELA)
@@ -635,19 +707,20 @@ func (elfAdapter) Extract(r io.ReaderAt, size int64) ([]StructNode, bool, []stri
 }
 
 func readCStringFromTab(tab []byte, off uint32) string {
+	const maxELFSymbolNameLen = 512
 	if uint64(off) >= uint64(len(tab)) {
 		return ""
 	}
 	sub := tab[off:]
 	end := bytes.IndexByte(sub, 0)
 	if end < 0 {
-		if len(sub) > 64 {
-			sub = sub[:64]
+		if len(sub) > maxELFSymbolNameLen {
+			sub = sub[:maxELFSymbolNameLen]
 		}
 		return string(sub)
 	}
-	if end > 64 {
-		end = 64
+	if end > maxELFSymbolNameLen {
+		end = maxELFSymbolNameLen
 	}
 	return string(sub[:end])
 }

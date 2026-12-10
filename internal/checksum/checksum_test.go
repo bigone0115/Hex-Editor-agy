@@ -327,3 +327,224 @@ func TestLargePieceTableZeroMaterialization(t *testing.T) {
 		t.Fatalf("expected 0 full materializations on 8MB+ Piece Table checksum inspect/repair, got %d", buf.MaterializeCount())
 	}
 }
+
+func TestPhase5ChecksumFixes(t *testing.T) {
+	// 1. CRC-16/IBM (ARC, init 0x0000) vs CRC-16/MODBUS (init 0xFFFF) must differ
+	algIBM, ok1 := LookupAlgorithm("CRC16_IBM")
+	algMod, ok2 := LookupAlgorithm("CRC16_MODBUS")
+	if !ok1 || !ok2 {
+		t.Fatal("expected both CRC16_IBM and CRC16_MODBUS registered")
+	}
+	h1 := algIBM.NewHash()
+	_, _ = h1.Write([]byte("123456789"))
+	h2 := algMod.NewHash()
+	_, _ = h2.Write([]byte("123456789"))
+	if bytes.Equal(h1.Sum(nil), h2.Sum(nil)) {
+		t.Fatalf("CRC16_IBM and CRC16_MODBUS should not produce identical digests: %x", h1.Sum(nil))
+	}
+	// Standard check values for "123456789": ARC=0xBB3D, MODBUS=0x4B37
+	if binary.BigEndian.Uint16(h1.Sum(nil)) != 0xBB3D {
+		t.Errorf("CRC-16/IBM(ARC) check value mismatch: got 0x%04X want 0xBB3D", binary.BigEndian.Uint16(h1.Sum(nil)))
+	}
+	if binary.BigEndian.Uint16(h2.Sum(nil)) != 0x4B37 {
+		t.Errorf("CRC-16/MODBUS check value mismatch: got 0x%04X want 0x4B37", binary.BigEndian.Uint16(h2.Sum(nil)))
+	}
+
+	// 2. Self-inclusive (exclude_self=false) overlapping checksum must block auto-repair
+	raw := []byte{0x01, 0x02, 0x00, 0x00, 0x03, 0x04}
+	selfInc := EvaluateSpec(bytes.NewReader(raw), int64(len(raw)), ChecksumSpec{
+		TemplateName:        "T",
+		Path:                "T.self_inc",
+		AlgorithmName:       "CRC-16/CCITT-FALSE",
+		FieldOffset:         2,
+		FieldLength:         2,
+		BigEndian:           true,
+		RangeOffset:         0,
+		RangeLength:         6,
+		ExcludeSelf:         false,
+		ExcludeSelfExplicit: true,
+	})
+	if selfInc.Status != StatusMismatch || selfInc.CanRepair {
+		t.Fatalf("self-inclusive overlapping checksum must not be repairable: %+v", selfInc)
+	}
+
+	// 3. DAG nested checksums: outer + inner can now be repaired in ONE atomic topological batch!
+	pkt := make([]byte, 16)
+	copy(pkt[0:4], []byte("DATA"))
+	buf := buffer.New(pkt, "")
+	dagSpecs := []ChecksumSpec{
+		{
+			TemplateName: "NESTED", Path: "NESTED.outer", AlgorithmName: "CRC-32",
+			FieldOffset: 12, FieldLength: 4, RangeOffset: 0, RangeLength: 12, ExcludeSelf: true, ExcludeSelfExplicit: true,
+		},
+		{
+			TemplateName: "NESTED", Path: "NESTED.inner", AlgorithmName: "CRC-32",
+			FieldOffset: 8, FieldLength: 4, RangeOffset: 0, RangeLength: 8, ExcludeSelf: true, ExcludeSelfExplicit: true,
+		},
+	}
+	ent1 := EvaluateTemplateSpecs(buf, int64(buf.Len()), dagSpecs)
+	if !ent1[0].CanRepair || !ent1[1].CanRepair {
+		t.Fatalf("expected both DAG entries repairable via topological cascade, got outer=%+v inner=%+v", ent1[0], ent1[1])
+	}
+	if applied, err := ApplyRepairs(buf, ent1, []bool{true, true}); err != nil || applied != 2 {
+		t.Fatalf("one-shot DAG topological repair failed: applied=%d err=%v", applied, err)
+	}
+	ent2 := EvaluateTemplateSpecs(buf, int64(buf.Len()), dagSpecs)
+	if ent2[0].Status != StatusOK || ent2[1].Status != StatusOK {
+		t.Fatalf("expected both OK after one-shot DAG repair, got outer=%+v inner=%+v", ent2[0], ent2[1])
+	}
+	// Single Undo must revert both outer & inner together
+	if _, _, ok := buf.Undo(); !ok {
+		t.Fatal("expected single Undo to succeed")
+	}
+	entUndo := EvaluateTemplateSpecs(buf, int64(buf.Len()), dagSpecs)
+	if entUndo[0].Status != StatusMismatch || entUndo[1].Status != StatusMismatch {
+		t.Fatalf("expected both MISMATCH after single Undo, got %+v", entUndo)
+	}
+
+	// 4. Tarjan SCC cycle detection: 0->1->2->0 is cyclic, 3->0 is acyclic
+	cyc := detectCycles(4, [][]int{{1}, {2}, {0}, {0}})
+	if !cyc[0] || !cyc[1] || !cyc[2] || cyc[3] {
+		t.Fatalf("Tarjan SCC cycle detection wrong: %v", cyc)
+	}
+
+	// 5. BuildPatchOps all-or-nothing validation for multi-target entries
+	badMulti := Entry{
+		Status: StatusMismatch, CanRepair: true, ExpectedBytes: []byte{1, 2, 3, 4},
+		Targets: []FieldTarget{
+			{Label: "LFH", Offset: 10, Length: 4},
+			{Label: "CD", Offset: -1, Length: 4}, // invalid!
+		},
+	}
+	if ops := BuildPatchOps([]Entry{badMulti}, []bool{true}); len(ops) != 0 {
+		t.Fatalf("expected 0 ops when any target is invalid, got %d", len(ops))
+	}
+
+	// 6. Empty ZIP (PK\x05\x06) recognized cleanly as ZIP
+	emptyZIP := make([]byte, 22)
+	copy(emptyZIP[0:4], []byte{'P', 'K', 0x05, 0x06})
+	repEmpty := Inspect(bytes.NewReader(emptyZIP), int64(len(emptyZIP)))
+	if repEmpty.Format != "ZIP" {
+		t.Fatalf("expected empty ZIP recognized as ZIP, got %q", repEmpty.Format)
+	}
+
+	// 7. PNG missing IEND emits truncation warning
+	ihdr := make([]byte, 13)
+	noIEND := buildTestPNG([][2]string{{"IHDR", string(ihdr)}})
+	repNoIEND := Inspect(bytes.NewReader(noIEND), int64(len(noIEND)))
+	if len(repNoIEND.Warnings) == 0 {
+		t.Fatalf("expected warning for PNG missing IEND chunk")
+	}
+
+	// 8. Corrupted Deflate stream reports StatusError (not StatusUnsupported)
+	badDef := buildCustomZIP([]zipBuildEntry{{name: "corrupt.bin", payload: []byte("hello deflate stream payload"), method: 8}}, false, 0)
+	// Corrupt compressed payload bytes right after LFH (30 + len("corrupt.bin") = 41)
+	badDef[41] ^= 0xFF
+	badDef[42] ^= 0xFF
+	repBadDef := Inspect(bytes.NewReader(badDef), int64(len(badDef)))
+	if len(repBadDef.Entries) != 1 || repBadDef.Entries[0].Status != StatusError {
+		t.Fatalf("expected StatusError on corrupted Deflate stream, got %+v", repBadDef.Entries)
+	}
+
+	// 9. LFH vs CD Bit 3 Data Descriptor mismatch blocked
+	ddZip := buildCustomZIP([]zipBuildEntry{{name: "m.txt", payload: []byte("abc"), method: 0, useDD: true, ddWithSig: true}}, false, 0)
+	ddZip[6] &^= 0x08 // clear Bit 3 in LFH while CD still has Bit 3 set
+	repBit3 := Inspect(bytes.NewReader(ddZip), int64(len(ddZip)))
+	if len(repBit3.Entries) != 1 || repBit3.Entries[0].Status != StatusError || repBit3.Entries[0].CanRepair {
+		t.Fatalf("expected Bit 3 mismatch blocked as StatusError, got %+v", repBit3.Entries)
+	}
+}
+
+func TestTrackA1DAGTopologicalCascadeRepair(t *testing.T) {
+	// 1. 3-level deep DAG (level3 -> level2 -> level1) on an 8MB+ Piece Table (zero materialization!)
+	const bigSz = 8*1024*1024 + 64
+	raw := make([]byte, bigSz)
+	copy(raw[0:8], []byte("AGY_DAG!"))
+	buf := buffer.NewPieceTableBuffer(raw, "")
+
+	specs := []ChecksumSpec{
+		// Deliberately listed in reverse order (outer -> middle -> inner)
+		{
+			TemplateName: "DEEP", Path: "DEEP.level3_outer", AlgorithmName: "CRC-32",
+			FieldOffset: bigSz - 4, FieldLength: 4, BigEndian: true,
+			RangeOffset: 0, RangeLength: bigSz - 4, ExcludeSelf: true, ExcludeSelfExplicit: true,
+		},
+		{
+			TemplateName: "DEEP", Path: "DEEP.level2_mid", AlgorithmName: "CRC-32C",
+			FieldOffset: bigSz - 8, FieldLength: 4, BigEndian: false,
+			RangeOffset: 0, RangeLength: bigSz - 8, ExcludeSelf: true, ExcludeSelfExplicit: true,
+		},
+		{
+			TemplateName: "DEEP", Path: "DEEP.level1_inner", AlgorithmName: "CRC-16/CCITT-FALSE",
+			FieldOffset: bigSz - 10, FieldLength: 2, BigEndian: true,
+			RangeOffset: 0, RangeLength: bigSz - 10, ExcludeSelf: true, ExcludeSelfExplicit: true,
+		},
+	}
+
+	ent := EvaluateTemplateSpecs(buf, int64(buf.Len()), specs)
+	for i, e := range ent {
+		if e.Status != StatusMismatch || !e.CanRepair {
+			t.Fatalf("entry[%d] expected repairable mismatch, got %+v", i, e)
+		}
+	}
+	applied, err := ApplyRepairs(buf, ent, []bool{true, true, true})
+	if err != nil || applied != 3 {
+		t.Fatalf("3-level DAG cascade repair failed: applied=%d err=%v", applied, err)
+	}
+	if buf.MaterializeCount() != 0 {
+		t.Fatalf("expected 0 full materializations on 8MB+ Piece Table DAG repair, got %d", buf.MaterializeCount())
+	}
+
+	after := EvaluateTemplateSpecs(buf, int64(buf.Len()), specs)
+	for i, e := range after {
+		if e.Status != StatusOK {
+			t.Fatalf("entry[%d] (%s) expected StatusOK after 1-shot cascade repair, got %+v", i, e.Path, e)
+		}
+	}
+
+	// Single Undo + Redo must atomically revert and restore all 3 levels
+	if _, _, ok := buf.Undo(); !ok {
+		t.Fatal("Undo failed")
+	}
+	afterUndo := EvaluateTemplateSpecs(buf, int64(buf.Len()), specs)
+	if afterUndo[0].Status != StatusMismatch || afterUndo[1].Status != StatusMismatch || afterUndo[2].Status != StatusMismatch {
+		t.Fatalf("expected all 3 levels reverted after single Undo, got %+v", afterUndo)
+	}
+	if _, _, ok := buf.Redo(); !ok {
+		t.Fatal("Redo failed")
+	}
+	afterRedo := EvaluateTemplateSpecs(buf, int64(buf.Len()), specs)
+	if afterRedo[0].Status != StatusOK || afterRedo[1].Status != StatusOK || afterRedo[2].Status != StatusOK {
+		t.Fatalf("expected all 3 levels restored after single Redo, got %+v", afterRedo)
+	}
+
+	// 2. Built-in PE checksum + inner template checksum repaired together in 1 shot
+	peRaw, _ := buildMinimalPE(1024, false)
+	peBuf := buffer.New(peRaw, "")
+	peRep := Inspect(peBuf, int64(peBuf.Len()))
+	innerSpec := ChecksumSpec{
+		TemplateName: "EMBED", Path: "EMBED.tail_crc", AlgorithmName: "CRC-32",
+		FieldOffset: 1020, FieldLength: 4, BigEndian: true,
+		RangeOffset: 900, RangeLength: 120, ExcludeSelf: true, ExcludeSelfExplicit: true,
+	}
+	innerEnt := EvaluateTemplateSpecs(peBuf, int64(peBuf.Len()), []ChecksumSpec{innerSpec})
+	combined := append(peRep.Entries, innerEnt...)
+	if applied, err := ApplyRepairs(peBuf, combined, []bool{true, true}); err != nil || applied != 2 {
+		t.Fatalf("combined PE + inner template DAG repair failed: applied=%d err=%v", applied, err)
+	}
+	if peRep2 := Inspect(peBuf, int64(peBuf.Len())); peRep2.Entries[0].Status != StatusOK {
+		t.Fatalf("PE checksum expected StatusOK after cascading over inner template fix, got %+v", peRep2.Entries[0])
+	}
+	if inner2 := EvaluateTemplateSpecs(peBuf, int64(peBuf.Len()), []ChecksumSpec{innerSpec}); inner2[0].Status != StatusOK {
+		t.Fatalf("inner template checksum expected StatusOK, got %+v", inner2[0])
+	}
+
+	// 3. Cycle among selected manual entries must still be blocked
+	cycEntries := []Entry{
+		{Path: "A", Status: StatusMismatch, CanRepair: true, FieldOffset: 0, FieldLength: 4, RangeOffset: 4, RangeLength: 4, ExpectedBytes: []byte{1, 2, 3, 4}},
+		{Path: "B", Status: StatusMismatch, CanRepair: true, FieldOffset: 4, FieldLength: 4, RangeOffset: 0, RangeLength: 4, ExpectedBytes: []byte{5, 6, 7, 8}},
+	}
+	if _, err := ApplyRepairs(buffer.New(make([]byte, 16), ""), cycEntries, []bool{true, true}); err == nil {
+		t.Fatal("expected cycle among selected entries to fail")
+	}
+}

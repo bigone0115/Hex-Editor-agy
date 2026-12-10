@@ -3,8 +3,11 @@ package ui
 import (
 	"image"
 	"image/color"
+	"math"
 
 	"gioui.org/font"
+	"gioui.org/io/event"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op/clip"
@@ -161,6 +164,38 @@ func DrawLabel(gtx C, th *WorkstationTheme, txt string, sp unit.Sp, col color.NR
 	return lbl.Layout(gtx)
 }
 
+// DrawWrappedLabel renders a multi-line wrapping UI label for warnings and setting descriptions.
+func DrawWrappedLabel(gtx C, th *WorkstationTheme, txt string, sp unit.Sp, col color.NRGBA, bold bool) D {
+	lbl := material.Label(th.Mat, sp, txt)
+	lbl.Font = th.UIFont
+	if bold {
+		lbl.Font.Weight = font.Bold
+	}
+	lbl.Color = col
+	lbl.MaxLines = 0
+	return lbl.Layout(gtx)
+}
+
+func srgbChannelLinear(v uint8) float64 {
+	c := float64(v) / 255.0
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+// ContrastTextColor chooses a high-contrast foreground color (dark ink or light alabaster)
+// against bg using WCAG 2.1 relative luminance so custom accent colors always remain legible.
+func ContrastTextColor(bg color.NRGBA) color.NRGBA {
+	lum := 0.2126*srgbChannelLinear(bg.R) +
+		0.7152*srgbChannelLinear(bg.G) +
+		0.0722*srgbChannelLinear(bg.B)
+	if lum > 0.183 {
+		return ARGB(0xFF0D0F12)
+	}
+	return ARGB(0xFFF8FAFC)
+}
+
 // DrawMonoLabel renders a fixed-pitch monospace text run.
 func DrawMonoLabel(gtx C, th *WorkstationTheme, txt string, sp unit.Sp, col color.NRGBA, bold bool) D {
 	lbl := material.Label(th.Mat, sp, txt)
@@ -212,7 +247,7 @@ func DrawInstrumentButton(gtx C, th *WorkstationTheme, btn *widget.Clickable, la
 				}.Layout(gtx, func(gtx C) D {
 					fg := InstrumentColors.TextAlabaster
 					if primary {
-						fg = ARGB(0xFF0D0F12)
+						fg = ContrastTextColor(InstrumentColors.SignalAmber)
 					} else if active {
 						fg = InstrumentColors.SignalAmber
 					}
@@ -301,7 +336,7 @@ func DrawChoicePill(gtx C, th *WorkstationTheme, btn *widget.Clickable, label st
 				}.Layout(gtx, func(gtx C) D {
 					fg := InstrumentColors.TextSilver
 					if selected {
-						fg = ARGB(0xFF0D0F12)
+						fg = ContrastTextColor(InstrumentColors.SignalAmber)
 					} else if btn.Hovered() {
 						fg = InstrumentColors.TextAlabaster
 					}
@@ -347,7 +382,7 @@ func DrawToggleSwitch(gtx C, th *WorkstationTheme, btn *widget.Clickable, on boo
 				knobCol := InstrumentColors.TextSilver
 				if on {
 					knobX = trackW - knobSz - gtx.Dp(unit.Dp(3))
-					knobCol = ARGB(0xFF0D0F12)
+					knobCol = ContrastTextColor(InstrumentColors.SignalAmber)
 				}
 				FillRRect(gtx, image.Rect(knobX, knobY, knobX+knobSz, knobY+knobSz), knobSz/2, knobCol)
 				return D{Size: image.Pt(trackW, trackH)}
@@ -396,15 +431,44 @@ func DrawTabButton(gtx C, th *WorkstationTheme, btn *widget.Clickable, title str
 	})
 }
 
+type editorPadTag struct {
+	ed *widget.Editor
+}
+
 // DrawEditorBox renders a rounded recessed input well containing a single-line widget.Editor.
 func DrawEditorBox(gtx C, th *WorkstationTheme, ed *widget.Editor, hint string, widthDp unit.Dp, mono bool) D {
 	pxW := gtx.Dp(widthDp)
-	if gtx.Constraints.Max.X > 0 && pxW > gtx.Constraints.Max.X {
+	if pxW > gtx.Constraints.Max.X {
 		pxW = gtx.Constraints.Max.X
+	}
+	if pxW < 0 {
+		pxW = 0
 	}
 	gtx.Constraints.Min.X = pxW
 	gtx.Constraints.Max.X = pxW
+	if ed.SingleLine {
+		lineH := gtx.Dp(unit.Dp(28))
+		if gtx.Constraints.Max.Y > 0 && lineH > gtx.Constraints.Max.Y {
+			lineH = gtx.Constraints.Max.Y
+		}
+		gtx.Constraints.Min.Y = lineH
+		gtx.Constraints.Max.Y = lineH
+	}
 	rad := gtx.Dp(unit.Dp(6))
+
+	padTag := editorPadTag{ed: ed}
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: padTag,
+			Kinds:  pointer.Press,
+		})
+		if !ok {
+			break
+		}
+		if pe, isP := ev.(pointer.Event); isP && pe.Kind == pointer.Press {
+			gtx.Execute(key.FocusCmd{Tag: ed})
+		}
+	}
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx C) D {
@@ -414,10 +478,46 @@ func DrawEditorBox(gtx C, th *WorkstationTheme, ed *widget.Editor, hint string, 
 				border = InstrumentColors.SignalAmber
 			}
 			FillCardRRect(gtx, image.Rectangle{Max: sz}, rad, InstrumentColors.InputWell, border)
+			if sz.X > 0 && sz.Y > 0 {
+				pStack := clip.Rect{Max: sz}.Push(gtx.Ops)
+				pointer.CursorText.Add(gtx.Ops)
+				event.Op(gtx.Ops, padTag)
+				pStack.Pop()
+			}
 			return D{Size: sz}
 		}),
 		layout.Stacked(func(gtx C) D {
-			return layout.Inset{
+			if ed.SingleLine {
+				lineH := gtx.Dp(unit.Dp(28))
+				if gtx.Constraints.Max.Y > 0 && lineH > gtx.Constraints.Max.Y {
+					lineH = gtx.Constraints.Max.Y
+				}
+				gtx.Constraints.Min = image.Pt(pxW, lineH)
+				gtx.Constraints.Max = image.Pt(pxW, lineH)
+				cStack := clip.Rect{Max: image.Pt(pxW, lineH)}.Push(gtx.Ops)
+				layout.Inset{
+					Top:    unit.Dp(5),
+					Bottom: unit.Dp(5),
+					Left:   unit.Dp(8),
+					Right:  unit.Dp(8),
+				}.Layout(gtx, func(gtx C) D {
+					gtx.Constraints.Min.Y = 0
+					me := material.Editor(th.Mat, ed, hint)
+					if mono {
+						me.Font = th.MonoFont
+					} else {
+						me.Font = th.UIFont
+					}
+					me.TextSize = unit.Sp(12)
+					me.Color = InstrumentColors.TextAlabaster
+					me.HintColor = InstrumentColors.TextMuted
+					me.SelectionColor = WithAlpha(InstrumentColors.LogicBlue, 120)
+					return me.Layout(gtx)
+				})
+				cStack.Pop()
+				return D{Size: image.Pt(pxW, lineH)}
+			}
+			d := layout.Inset{
 				Top:    unit.Dp(5),
 				Bottom: unit.Dp(5),
 				Left:   unit.Dp(8),
@@ -435,6 +535,10 @@ func DrawEditorBox(gtx C, th *WorkstationTheme, ed *widget.Editor, hint string, 
 				me.SelectionColor = WithAlpha(InstrumentColors.LogicBlue, 120)
 				return me.Layout(gtx)
 			})
+			if d.Size.X < pxW {
+				d.Size.X = pxW
+			}
+			return d
 		}),
 	)
 }

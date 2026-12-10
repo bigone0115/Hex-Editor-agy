@@ -19,23 +19,31 @@ type mmapBacking struct {
 	size    int
 }
 
-func openMmapReadOnly(path string, size int64) ([]byte, *mmapBacking, error) {
-	if size <= 0 {
-		return nil, nil, nil
-	}
-	if size > int64(math.MaxInt) {
-		return nil, nil, fmt.Errorf("mmap 크기가 플랫폼 최대치를 초과했습니다: %d", size)
-	}
+func openMmapReadOnly(path string) ([]byte, *mmapBacking, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	size := st.Size()
+	if size <= 0 {
+		_ = f.Close()
+		return nil, nil, nil
+	}
+	if size > int64(math.MaxInt) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("mmap 크기가 플랫폼 최대치를 초과했습니다: %d", size)
 	}
 	hMap, err := syscall.CreateFileMapping(
 		syscall.Handle(f.Fd()),
 		nil,
 		syscall.PAGE_READONLY,
-		uint32(uint64(size)>>32),
-		uint32(size),
+		0,
+		0,
 		nil,
 	)
 	if err != nil {

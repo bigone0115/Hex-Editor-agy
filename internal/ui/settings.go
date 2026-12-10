@@ -13,11 +13,13 @@ import (
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"gioui.org/widget"
 
 	"hex_editor_agy/internal/checksum"
 	"hex_editor_agy/internal/patch"
+	"hex_editor_agy/internal/platform"
 )
 
 // WorkstationSettings holds user-customizable preferences persisted in configs/user_settings.json.
@@ -62,6 +64,9 @@ type WorkstationSettings struct {
 	ShowLeftDock    bool    `json:"show_left_dock"`
 	ShowRightDock   bool    `json:"show_right_dock"`
 	ShowBottomDock  bool    `json:"show_bottom_dock"`
+
+	// 6. Custom Byte Highlight Rules (Auto-Colorizer)
+	HighlightRules []ByteHighlightRule `json:"highlight_rules,omitempty"`
 }
 
 // DefaultSettings returns the factory default configuration.
@@ -81,8 +86,8 @@ func DefaultSettings() WorkstationSettings {
 		SelectionHex:        "#4A90E2",
 		BgHex:               "#141619",
 		PanelHex:            "#1A1D22",
-		AsciiHex:            "#D8DEE9",
-		NullHex:             "#3B414E",
+		AsciiHex:            "#E2E8F0",
+		NullHex:             "#4B5363",
 		DefaultOverwrite:    true,
 		BackupOnSave:        true,
 		NewBufferSize:       256,
@@ -98,6 +103,7 @@ func DefaultSettings() WorkstationSettings {
 		ShowLeftDock:        true,
 		ShowRightDock:       true,
 		ShowBottomDock:      false,
+		HighlightRules:      DefaultHighlightRules(),
 	}
 }
 
@@ -120,8 +126,8 @@ var themePresets = [5]colorPresetDef{
 		SelectionHex: "#4A90E2",
 		BgHex:        "#141619",
 		PanelHex:     "#1A1D22",
-		AsciiHex:     "#D8DEE9",
-		NullHex:      "#3B414E",
+		AsciiHex:     "#E2E8F0",
+		NullHex:      "#4B5363",
 	},
 	{
 		Code:         "CYAN",
@@ -170,8 +176,8 @@ var (
 	selectionSwatches = [8]string{"#4A90E2", "#3B82F6", "#26A69A", "#8B5CF6", "#5E81AC", "#E06C75", "#D19A66", "#10B981"}
 	bgSwatches        = [8]string{"#141619", "#0B0D10", "#0F141C", "#0D1110", "#141114", "#18181B", "#1C2028", "#1E1E2E"}
 	panelSwatches     = [8]string{"#1A1D22", "#12151A", "#151C28", "#141A18", "#1D181D", "#202026", "#242933", "#27273A"}
-	asciiSwatches     = [8]string{"#D8DEE9", "#FFFFFF", "#A3BE8C", "#88C0D0", "#EBCB8B", "#D1FAE5", "#F3E8EE", "#93C5FD"}
-	nullSwatches      = [8]string{"#3B414E", "#2D3748", "#334155", "#2D3F39", "#453745", "#4C566A", "#52525B", "#64748B"}
+	asciiSwatches     = [8]string{"#E2E8F0", "#FFFFFF", "#A3BE8C", "#88C0D0", "#EBCB8B", "#D1FAE5", "#F3E8EE", "#93C5FD"}
+	nullSwatches      = [8]string{"#4B5363", "#2D3748", "#334155", "#2D3F39", "#453745", "#4C566A", "#52525B", "#64748B"}
 )
 
 // SettingsUIState holds interactive widgets for the 2-column Settings Tab.
@@ -223,6 +229,21 @@ type SettingsUIState struct {
 	btnResetZIPLimit widget.Clickable
 	zipLimitMsg      string
 
+	// Custom Byte Highlight Rules (Auto-Colorizer) Controls
+	hlNameEd     widget.Editor
+	hlSpecEd     widget.Editor
+	hlColorIdx   int
+	btnHLColor   widget.Clickable
+	btnHLAdd     widget.Clickable
+	hlToggleBtns []widget.Clickable
+	hlDelBtns    []widget.Clickable
+	hlMsg        string
+
+	// Windows Explorer Context Menu (HKCU)
+	btnExplorerCtxMenu widget.Clickable
+	explorerMenuReg    bool
+	explorerMenuMsg    string
+
 	// Bottom Sidebar Actions
 	btnClearRecent   widget.Clickable
 	btnResetDefaults widget.Clickable
@@ -241,16 +262,16 @@ var (
 	settingZIPRatioOpts     = [4]int{20, 50, 100, 250}
 )
 
-func parseHexColor(hexStr string, fallback color.NRGBA) (color.NRGBA, string) {
+func parseHexColor(hexStr string, fallback color.NRGBA) (color.NRGBA, string, bool) {
 	cleaned := strings.TrimSpace(strings.ToUpper(hexStr))
 	cleaned = strings.TrimPrefix(cleaned, "#")
 	cleaned = strings.TrimPrefix(cleaned, "0X")
 	if len(cleaned) != 6 {
-		return fallback, fmt.Sprintf("#%02X%02X%02X", fallback.R, fallback.G, fallback.B)
+		return fallback, fmt.Sprintf("#%02X%02X%02X", fallback.R, fallback.G, fallback.B), false
 	}
 	v, err := strconv.ParseUint(cleaned, 16, 32)
 	if err != nil {
-		return fallback, fmt.Sprintf("#%02X%02X%02X", fallback.R, fallback.G, fallback.B)
+		return fallback, fmt.Sprintf("#%02X%02X%02X", fallback.R, fallback.G, fallback.B), false
 	}
 	col := color.NRGBA{
 		A: 0xFF,
@@ -258,7 +279,7 @@ func parseHexColor(hexStr string, fallback color.NRGBA) (color.NRGBA, string) {
 		G: uint8(v >> 8),
 		B: uint8(v),
 	}
-	return col, "#" + cleaned
+	return col, "#" + cleaned, true
 }
 
 func (ws *WorkstationApp) settingsFilePath() string {
@@ -275,6 +296,11 @@ func (ws *WorkstationApp) loadSettings() {
 	ws.SettingsUI.zipDecompEd.Submit = true
 	ws.SettingsUI.zipRatioEd.SingleLine = true
 	ws.SettingsUI.zipRatioEd.Submit = true
+	ws.SettingsUI.hlNameEd.SingleLine = true
+	ws.SettingsUI.hlNameEd.Submit = true
+	ws.SettingsUI.hlSpecEd.SingleLine = true
+	ws.SettingsUI.hlSpecEd.Submit = true
+	ws.SettingsUI.explorerMenuReg = platform.IsExplorerContextMenuRegistered()
 
 	s := DefaultSettings()
 	if raw, err := os.ReadFile(ws.settingsFilePath()); err == nil {
@@ -373,12 +399,12 @@ func sanitizeSettings(s WorkstationSettings) WorkstationSettings {
 	if s.ThemePreset == "" {
 		s.ThemePreset = "AMBER"
 	}
-	_, s.AccentHex = parseHexColor(s.AccentHex, ARGB(0xFFE5A93C))
-	_, s.SelectionHex = parseHexColor(s.SelectionHex, ARGB(0xFF4A90E2))
-	_, s.BgHex = parseHexColor(s.BgHex, ARGB(0xFF141619))
-	_, s.PanelHex = parseHexColor(s.PanelHex, ARGB(0xFF1A1D22))
-	_, s.AsciiHex = parseHexColor(s.AsciiHex, ARGB(0xFFD8DEE9))
-	_, s.NullHex = parseHexColor(s.NullHex, ARGB(0xFF3B414E))
+	_, s.AccentHex, _ = parseHexColor(s.AccentHex, ARGB(0xFFE5A93C))
+	_, s.SelectionHex, _ = parseHexColor(s.SelectionHex, ARGB(0xFF4A90E2))
+	_, s.BgHex, _ = parseHexColor(s.BgHex, ARGB(0xFF141619))
+	_, s.PanelHex, _ = parseHexColor(s.PanelHex, ARGB(0xFF1A1D22))
+	_, s.AsciiHex, _ = parseHexColor(s.AsciiHex, ARGB(0xFFE2E8F0))
+	_, s.NullHex, _ = parseHexColor(s.NullHex, ARGB(0xFF4B5363))
 	if s.LeftDockWidth < 180 || s.LeftDockWidth > 540 {
 		s.LeftDockWidth = def.LeftDockWidth
 	}
@@ -397,11 +423,13 @@ func sanitizeSettings(s WorkstationSettings) WorkstationSettings {
 	return s
 }
 
-func (ws *WorkstationApp) saveSettings() {
+func (ws *WorkstationApp) saveSettings() error {
 	path := ws.settingsFilePath()
-	if raw, err := json.MarshalIndent(ws.Settings, "", "  "); err == nil {
-		_ = patch.WriteFileAtomic(path, raw)
+	raw, err := json.MarshalIndent(ws.Settings, "", "  ")
+	if err != nil {
+		return err
 	}
+	return patch.WriteFileAtomic(path, raw)
 }
 
 // ApplySettings applies s across InstrumentColors, Theme, open HexCanvases, and Forensic Panels in real time.
@@ -409,18 +437,19 @@ func (ws *WorkstationApp) ApplySettings(s WorkstationSettings, persist bool) {
 	s = sanitizeSettings(s)
 	ws.Settings = s
 
-	InstrumentColors.SignalAmber, _ = parseHexColor(s.AccentHex, ARGB(0xFFE5A93C))
-	InstrumentColors.LogicBlue, _ = parseHexColor(s.SelectionHex, ARGB(0xFF4A90E2))
-	InstrumentColors.ChassisSlate, _ = parseHexColor(s.BgHex, ARGB(0xFF141619))
-	InstrumentColors.BilletPanel, _ = parseHexColor(s.PanelHex, ARGB(0xFF1A1D22))
-	InstrumentColors.BytePrintable, _ = parseHexColor(s.AsciiHex, ARGB(0xFFD8DEE9))
-	InstrumentColors.ByteNull, _ = parseHexColor(s.NullHex, ARGB(0xFF3B414E))
+	InstrumentColors.SignalAmber, _, _ = parseHexColor(s.AccentHex, ARGB(0xFFE5A93C))
+	InstrumentColors.LogicBlue, _, _ = parseHexColor(s.SelectionHex, ARGB(0xFF4A90E2))
+	InstrumentColors.ChassisSlate, _, _ = parseHexColor(s.BgHex, ARGB(0xFF141619))
+	InstrumentColors.BilletPanel, _, _ = parseHexColor(s.PanelHex, ARGB(0xFF1A1D22))
+	InstrumentColors.BytePrintable, _, _ = parseHexColor(s.AsciiHex, ARGB(0xFFE2E8F0))
+	InstrumentColors.ByteNull, _, _ = parseHexColor(s.NullHex, ARGB(0xFF4B5363))
 
 	if ws.Theme != nil {
 		ws.Theme.MonoFontSize = unit.Sp(s.MonoFontSize)
 		if ws.Theme.Mat != nil {
 			ws.Theme.Mat.Palette.Bg = InstrumentColors.ChassisSlate
 			ws.Theme.Mat.Palette.ContrastBg = InstrumentColors.SignalAmber
+			ws.Theme.Mat.Palette.ContrastFg = ContrastTextColor(InstrumentColors.SignalAmber)
 		}
 	}
 
@@ -438,7 +467,9 @@ func (ws *WorkstationApp) ApplySettings(s WorkstationSettings, persist bool) {
 	}
 
 	if persist {
-		ws.saveSettings()
+		if err := ws.saveSettings(); err != nil {
+			ws.StatusBanner = "설정 저장 실패: " + err.Error()
+		}
 	}
 }
 
@@ -452,10 +483,19 @@ func (ws *WorkstationApp) applyCanvasSettings(hc *HexCanvas) {
 	hc.AddressBase = s.AddressBase
 	hc.LowercaseHex = s.LowercaseHex
 	hc.ShowASCII = s.ShowASCII
+	if !hc.ShowASCII && hc.ActivePane == "ASCII" {
+		hc.ActivePane = "HEX"
+		hc.NibbleIndex = 0
+	}
 	hc.ShowMinimap = s.ShowMinimap
 	hc.ShowGridLines = s.ShowGridLines
 	hc.HeatmapMode = s.DefaultHeat
-	hc.OverwriteMode = s.DefaultOverwrite
+	hc.HighlightRules = CompileHighlightRules(s.HighlightRules)
+	if hc.Buf != nil && hc.Buf.SourceKind == "RAM" {
+		hc.OverwriteMode = true
+	} else {
+		hc.OverwriteMode = s.DefaultOverwrite
+	}
 	if hc.Buf != nil {
 		hc.Buf.BackupOnSave = s.BackupOnSave
 	}
@@ -467,7 +507,10 @@ func (ws *WorkstationApp) isColorEditorFocused(gtx C) bool {
 			return true
 		}
 	}
-	return gtx.Source.Focused(&ws.SettingsUI.zipDecompEd) || gtx.Source.Focused(&ws.SettingsUI.zipRatioEd)
+	return gtx.Source.Focused(&ws.SettingsUI.zipDecompEd) ||
+		gtx.Source.Focused(&ws.SettingsUI.zipRatioEd) ||
+		gtx.Source.Focused(&ws.SettingsUI.hlNameEd) ||
+		gtx.Source.Focused(&ws.SettingsUI.hlSpecEd)
 }
 
 func (ws *WorkstationApp) handleSettingsInteractions(gtx C) {
@@ -475,6 +518,7 @@ func (ws *WorkstationApp) handleSettingsInteractions(gtx C) {
 	ui := &ws.SettingsUI
 	changed := false
 	syncEditors := false
+	customBanner := ""
 
 	for i := range ui.catBtns {
 		if ui.catBtns[i].Clicked(gtx) {
@@ -511,13 +555,21 @@ func (ws *WorkstationApp) handleSettingsInteractions(gtx C) {
 		s.LowercaseHex = true
 		changed = true
 	}
-	if ui.btnFontSmaller.Clicked(gtx) && s.MonoFontSize > 10 {
-		s.MonoFontSize--
-		changed = true
+	if ui.btnFontSmaller.Clicked(gtx) {
+		if s.MonoFontSize > 10 {
+			s.MonoFontSize--
+			changed = true
+		} else {
+			ws.StatusBanner = "최소 글자 크기(10 sp)입니다."
+		}
 	}
-	if ui.btnFontLarger.Clicked(gtx) && s.MonoFontSize < 18 {
-		s.MonoFontSize++
-		changed = true
+	if ui.btnFontLarger.Clicked(gtx) {
+		if s.MonoFontSize < 18 {
+			s.MonoFontSize++
+			changed = true
+		} else {
+			ws.StatusBanner = "최대 글자 크기(18 sp)입니다."
+		}
 	}
 	if ui.btnFontReset.Clicked(gtx) {
 		s.MonoFontSize = 13
@@ -616,23 +668,47 @@ func (ws *WorkstationApp) handleSettingsInteractions(gtx C) {
 		}
 		if applyCol {
 			txt := ui.customColorEd[idx].Text()
+			var parsedHex string
+			var valid bool
 			switch idx {
 			case 0:
-				_, s.AccentHex = parseHexColor(txt, InstrumentColors.SignalAmber)
+				_, parsedHex, valid = parseHexColor(txt, InstrumentColors.SignalAmber)
+				if valid {
+					s.AccentHex = parsedHex
+				}
 			case 1:
-				_, s.SelectionHex = parseHexColor(txt, InstrumentColors.LogicBlue)
+				_, parsedHex, valid = parseHexColor(txt, InstrumentColors.LogicBlue)
+				if valid {
+					s.SelectionHex = parsedHex
+				}
 			case 2:
-				_, s.BgHex = parseHexColor(txt, InstrumentColors.ChassisSlate)
+				_, parsedHex, valid = parseHexColor(txt, InstrumentColors.ChassisSlate)
+				if valid {
+					s.BgHex = parsedHex
+				}
 			case 3:
-				_, s.PanelHex = parseHexColor(txt, InstrumentColors.BilletPanel)
+				_, parsedHex, valid = parseHexColor(txt, InstrumentColors.BilletPanel)
+				if valid {
+					s.PanelHex = parsedHex
+				}
 			case 4:
-				_, s.AsciiHex = parseHexColor(txt, InstrumentColors.BytePrintable)
+				_, parsedHex, valid = parseHexColor(txt, InstrumentColors.BytePrintable)
+				if valid {
+					s.AsciiHex = parsedHex
+				}
 			case 5:
-				_, s.NullHex = parseHexColor(txt, InstrumentColors.ByteNull)
+				_, parsedHex, valid = parseHexColor(txt, InstrumentColors.ByteNull)
+				if valid {
+					s.NullHex = parsedHex
+				}
 			}
-			s.ThemePreset = "CUSTOM"
-			changed = true
-			syncEditors = true
+			if !valid {
+				ws.StatusBanner = fmt.Sprintf("색상 코드 형식 오류: '%s' (#RRGGBB 6자리 16진수를 입력하세요)", strings.TrimSpace(txt))
+			} else {
+				s.ThemePreset = "CUSTOM"
+				changed = true
+				syncEditors = true
+			}
 		}
 	}
 
@@ -755,22 +831,109 @@ func (ws *WorkstationApp) handleSettingsInteractions(gtx C) {
 	// Sidebar Maintenance Actions
 	if ui.btnClearRecent.Clicked(gtx) {
 		ws.RecentFiles = nil
+		ws.recentFileMeta = nil
 		ws.saveRecentFiles()
 		ws.StatusBanner = "최근에 열었던 파일 기록을 모두 비웠습니다."
 	}
 	if ui.btnResetDefaults.Clicked(gtx) {
 		s = DefaultSettings()
+		ui.zipLimitMsg = ""
 		changed = true
 		syncEditors = true
-		ws.StatusBanner = "모든 설정을 초기 기본값으로 복원했습니다."
+		customBanner = "모든 설정을 초기 기본값으로 복원했습니다."
+	}
+
+	// Category 1 extra: Custom Byte Highlight Rules (Auto-Colorizer)
+	if ui.btnHLColor.Clicked(gtx) {
+		ui.hlColorIdx = (ui.hlColorIdx + 1) % len(bmColorPool)
+	}
+	addHLRule := ui.btnHLAdd.Clicked(gtx)
+	for {
+		ev, ok := ui.hlNameEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			addHLRule = true
+		}
+	}
+	for {
+		ev, ok := ui.hlSpecEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			addHLRule = true
+		}
+	}
+	if addHLRule {
+		if len(s.HighlightRules) >= 32 {
+			ui.hlMsg = "하이라이트 규칙은 최대 32개까지 등록할 수 있습니다."
+		} else if parsed, err := ParseHighlightRuleSpec(ui.hlSpecEd.Text()); err != nil {
+			ui.hlMsg = err.Error()
+		} else {
+			name := strings.TrimSpace(ui.hlNameEd.Text())
+			if name == "" {
+				name = "Rule " + parsed.Describe()
+			}
+			parsed.Name = name
+			c := ARGB(bmColorPool[ui.hlColorIdx%len(bmColorPool)])
+			parsed.ColorHex = fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+			parsed.Enabled = true
+			s.HighlightRules = append(s.HighlightRules, parsed)
+			ui.hlNameEd.SetText("")
+			ui.hlSpecEd.SetText("")
+			ui.hlMsg = fmt.Sprintf("규칙 추가 완료: %s (%s)", parsed.Name, parsed.Describe())
+			changed = true
+			customBanner = ui.hlMsg
+		}
+	}
+	ui.hlToggleBtns = ensureClickSlice(ui.hlToggleBtns, len(s.HighlightRules))
+	ui.hlDelBtns = ensureClickSlice(ui.hlDelBtns, len(s.HighlightRules))
+	for i := 0; i < len(s.HighlightRules); i++ {
+		if ui.hlToggleBtns[i].Clicked(gtx) {
+			s.HighlightRules[i].Enabled = !s.HighlightRules[i].Enabled
+			changed = true
+			customBanner = fmt.Sprintf("하이라이트 규칙 '%s' 상태 변경됨", s.HighlightRules[i].Name)
+		}
+		if ui.hlDelBtns[i].Clicked(gtx) {
+			rmName := s.HighlightRules[i].Name
+			s.HighlightRules = append(s.HighlightRules[:i], s.HighlightRules[i+1:]...)
+			changed = true
+			customBanner = fmt.Sprintf("하이라이트 규칙 삭제됨: %s", rmName)
+			break
+		}
+	}
+
+	if ui.btnExplorerCtxMenu.Clicked(gtx) {
+		target := !ui.explorerMenuReg
+		exePath, _ := os.Executable()
+		if err := platform.SetExplorerContextMenu(target, exePath); err != nil {
+			ui.explorerMenuMsg = "오류: " + err.Error()
+			ws.StatusBanner = ui.explorerMenuMsg
+		} else {
+			ui.explorerMenuReg = platform.IsExplorerContextMenuRegistered()
+			if target {
+				ui.explorerMenuMsg = "등록 완료: 탐색기에서 파일 우클릭 시 'AGY-HEX로 열기'가 표시됩니다."
+			} else {
+				ui.explorerMenuMsg = "해제 완료: 탐색기 우클릭 메뉴에서 AGY-HEX 항목을 제거했습니다."
+			}
+			ws.StatusBanner = ui.explorerMenuMsg
+		}
 	}
 
 	if changed {
-		ws.ApplySettings(s, true)
+		ws.ApplySettings(s, false)
 		if syncEditors {
 			ws.syncColorEditorsFromSettings()
 		}
-		ws.StatusBanner = "설정이 실시간으로 적용되어 자동 저장되었습니다."
+		if err := ws.saveSettings(); err != nil {
+			ws.StatusBanner = "설정 저장 실패: " + err.Error()
+		} else if customBanner != "" {
+			ws.StatusBanner = customBanner
+		} else {
+			ws.StatusBanner = "설정이 실시간으로 적용되어 자동 저장되었습니다."
+		}
 	}
 }
 
@@ -939,13 +1102,17 @@ func (ws *WorkstationApp) layoutLiveHexPreviewBox(gtx C) D {
 	s := ws.Settings
 
 	sampleBytes := []byte{0x41, 0x47, 0x59, 0x01, 0x00, 0x00, 0x10, 0x26, 0x90, 0x90, 0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0x00}
-	h := gtx.Dp(unit.Dp(74))
+	h := gtx.Dp(unit.Dp(58)) + gtx.Sp(th.MonoFontSize) + gtx.Dp(unit.Dp(6))
 	w := gtx.Constraints.Max.X
+	if w < 0 {
+		w = 0
+	}
 	rad := gtx.Dp(unit.Dp(10))
 
 	FillCardRRect(gtx, image.Rect(0, 0, w, h), rad, p.BilletPanel, p.HairlineRule)
 	FillRRect(gtx, image.Rect(0, 10, 4, h-10), 2, p.SignalAmber)
 
+	defer clip.Rect{Max: image.Pt(w, h)}.Push(gtx.Ops).Pop()
 	layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
@@ -1022,10 +1189,21 @@ func (ws *WorkstationApp) layoutLiveHexPreviewBox(gtx C) D {
 				}
 
 				if s.ShowASCII {
+					var asciiBuf strings.Builder
+					asciiBuf.WriteByte('|')
+					for _, bv := range sampleBytes {
+						if bv >= 0x20 && bv <= 0x7E {
+							asciiBuf.WriteByte(bv)
+						} else {
+							asciiBuf.WriteString("·")
+						}
+					}
+					asciiBuf.WriteByte('|')
+					asciiPreview := asciiBuf.String()
 					children = append(children,
 						layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
 						layout.Rigid(func(gtx C) D {
-							return DrawMonoLabel(gtx, th, "|AGY...&..·....·|", th.MonoFontSize, p.BytePrintable, false)
+							return DrawMonoLabel(gtx, th, asciiPreview, th.MonoFontSize, p.BytePrintable, false)
 						}),
 					)
 				}
@@ -1037,25 +1215,53 @@ func (ws *WorkstationApp) layoutLiveHexPreviewBox(gtx C) D {
 }
 
 // drawSettingCard renders a rounded preference card (minimum 66dp, auto-expanding for multi-row controls)
-// with a 320dp left label column and a right-aligned control group so text and buttons never clip or collide.
+// switching smoothly to a stacked layout on narrower viewports so descriptions and buttons never clip.
 func (ws *WorkstationApp) drawSettingCard(gtx C, title, desc string, controls func(gtx C) D) D {
+	return ws.drawSettingCardLayout(gtx, title, desc, false, controls)
+}
+
+func (ws *WorkstationApp) drawSettingCardStacked(gtx C, title, desc string, controls func(gtx C) D) D {
+	return ws.drawSettingCardLayout(gtx, title, desc, true, controls)
+}
+
+func (ws *WorkstationApp) drawSettingCardLayout(gtx C, title, desc string, forceStack bool, controls func(gtx C) D) D {
 	p := InstrumentColors
 	th := ws.Theme
 	minCardH := gtx.Dp(unit.Dp(66))
 	cardW := gtx.Constraints.Max.X
+	if cardW < 0 {
+		cardW = 0
+	}
 	rad := gtx.Dp(unit.Dp(8))
+	stacked := forceStack || cardW < gtx.Dp(unit.Dp(840))
 
 	return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 		innerGtx := gtx
 		innerGtx.Constraints.Min = image.Pt(cardW, minCardH)
-		innerGtx.Constraints.Max = image.Pt(cardW, gtx.Dp(unit.Dp(360)))
+		innerGtx.Constraints.Max = image.Pt(cardW, gtx.Dp(unit.Dp(520)))
 
 		macro := op.Record(gtx.Ops)
 		innerDims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(innerGtx, func(gtx C) D {
+			if stacked {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						return DrawLabel(gtx, th, title, unit.Sp(13), p.TextAlabaster, true)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+					layout.Rigid(func(gtx C) D {
+						return DrawWrappedLabel(gtx, th, desc, unit.Sp(11), p.TextSilver, false)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+					layout.Rigid(controls),
+				)
+			}
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
-				// Fixed-width Left Label Column (320dp) for crisp vertical alignment
+				// Fixed-width Left Label Column (300dp) for crisp vertical alignment
 				layout.Rigid(func(gtx C) D {
-					lblW := gtx.Dp(unit.Dp(320))
+					lblW := gtx.Dp(unit.Dp(300))
+					if lblW > gtx.Constraints.Max.X/2 {
+						lblW = gtx.Constraints.Max.X / 2
+					}
 					gtx.Constraints.Min.X = lblW
 					gtx.Constraints.Max.X = lblW
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -1064,10 +1270,11 @@ func (ws *WorkstationApp) drawSettingCard(gtx C, title, desc string, controls fu
 						}),
 						layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 						layout.Rigid(func(gtx C) D {
-							return DrawLabel(gtx, th, desc, unit.Sp(11), p.TextSilver, false)
+							return DrawWrappedLabel(gtx, th, desc, unit.Sp(11), p.TextSilver, false)
 						}),
 					)
 				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 				// Right Control Group
 				layout.Rigid(controls),
 			)
@@ -1245,10 +1452,33 @@ func (ws *WorkstationApp) buildColorSettingsRows() []func(gtx C) D {
 	return []func(gtx C) D{
 		// 1. Visual Theme Presets Card
 		func(gtx C) D {
-			return ws.drawSettingCard(gtx,
+			return ws.drawSettingCardStacked(gtx,
 				"원클릭 전체 테마 프리셋",
 				"배경·패널·커서·선택 영역이 조화롭게 구성된 5가지 테마를 즉시 적용합니다.",
 				func(gtx C) D {
+					if gtx.Constraints.Max.X < gtx.Dp(unit.Dp(820)) {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx C) D { return DrawChoicePill(gtx, th, &ui.btnThemes[0], themePresets[0].Name, s.ThemePreset == themePresets[0].Code) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Rigid(func(gtx C) D { return DrawChoicePill(gtx, th, &ui.btnThemes[1], themePresets[1].Name, s.ThemePreset == themePresets[1].Code) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Rigid(func(gtx C) D { return DrawChoicePill(gtx, th, &ui.btnThemes[2], themePresets[2].Name, s.ThemePreset == themePresets[2].Code) }),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+							layout.Rigid(func(gtx C) D {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx C) D { return DrawChoicePill(gtx, th, &ui.btnThemes[3], themePresets[3].Name, s.ThemePreset == themePresets[3].Code) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Rigid(func(gtx C) D { return DrawChoicePill(gtx, th, &ui.btnThemes[4], themePresets[4].Name, s.ThemePreset == themePresets[4].Code) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+									layout.Rigid(func(gtx C) D { return DrawInstrumentButton(gtx, th, &ui.btnResetColorsOnly, "기본 색상 복원", false, false) }),
+								)
+							}),
+						)
+					}
 					var children []layout.FlexChild
 					for i := range themePresets {
 						idx := i
@@ -1348,7 +1578,96 @@ func (ws *WorkstationApp) buildColorSettingsRows() []func(gtx C) D {
 				&ui.btnApplyCustomCol[5],
 			)
 		},
+
+		// 8. Custom Byte Highlight Rules (Auto-Colorizer)
+		func(gtx C) D {
+			return ws.drawHighlightRulesCard(gtx)
+		},
 	}
+}
+
+func (ws *WorkstationApp) drawHighlightRulesCard(gtx C) D {
+	p := InstrumentColors
+	th := ws.Theme
+	ui := &ws.SettingsUI
+	rules := ws.Settings.HighlightRules
+
+	return ws.drawSettingCardStacked(gtx,
+		"커스텀 바이트 하이라이트 규칙 (Auto-Colorizer)",
+		"특정 바이트(0x90), 범위(0x20-0x7E), 패턴(4D 5A)에 원하는 색상을 지정해 Hex 캔버스에서 실시간 강조합니다.",
+		func(gtx C) D {
+			ui.hlToggleBtns = ensureClickSlice(ui.hlToggleBtns, len(rules))
+			ui.hlDelBtns = ensureClickSlice(ui.hlDelBtns, len(rules))
+			rows := make([]layout.FlexChild, 0, len(rules)+3)
+			for i := range rules {
+				idx := i
+				r := rules[i]
+				col, _, _ := parseHexColor(r.ColorHex, p.SignalAmber)
+				rows = append(rows, layout.Rigid(func(gtx C) D {
+					return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								sz := gtx.Dp(unit.Dp(16))
+								FillRRect(gtx, image.Rect(0, 0, sz, sz), gtx.Dp(unit.Dp(4)), col)
+								return D{Size: image.Pt(sz, sz)}
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(func(gtx C) D {
+								gtx.Constraints.Min.X = gtx.Dp(unit.Dp(180))
+								return DrawLabel(gtx, th, r.Name, unit.Sp(11), p.TextAlabaster, r.Enabled)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Flexed(1, func(gtx C) D {
+								return DrawMonoLabel(gtx, th, r.Describe(), unit.Sp(10.5), col, true)
+							}),
+							layout.Rigid(func(gtx C) D {
+								lbl := "꺼짐"
+								if r.Enabled {
+									lbl = "활성"
+								}
+								return DrawInstrumentButton(gtx, th, &ui.hlToggleBtns[idx], lbl, false, r.Enabled)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx C) D {
+								return DrawInstrumentButton(gtx, th, &ui.hlDelBtns[idx], "삭제", false, false)
+							}),
+						)
+					})
+				}))
+			}
+			// Add New Rule Form
+			rows = append(rows, layout.Rigid(func(gtx C) D {
+				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+					cName := bmColorNames[ui.hlColorIdx%len(bmColorNames)]
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx C) D {
+							return DrawEditorBox(gtx, th, &ui.hlNameEd, "규칙 이름 (예: RET)", unit.Dp(130), false)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx C) D {
+							return DrawEditorBox(gtx, th, &ui.hlSpecEd, "0xC3 / 20-7E / 4D 5A", unit.Dp(150), true)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx C) D {
+							return DrawInstrumentButton(gtx, th, &ui.btnHLColor, cName, false, false)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx C) D {
+							return DrawInstrumentButton(gtx, th, &ui.btnHLAdd, "규칙 추가", true, false)
+						}),
+					)
+				})
+			}))
+			if ui.hlMsg != "" {
+				rows = append(rows, layout.Rigid(func(gtx C) D {
+					return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+						return DrawLabel(gtx, th, ui.hlMsg, unit.Sp(10.5), p.DiagTeal, false)
+					})
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		},
+	)
 }
 
 func (ws *WorkstationApp) drawColorPickerCard(
@@ -1362,14 +1681,14 @@ func (ws *WorkstationApp) drawColorPickerCard(
 	p := InstrumentColors
 	th := ws.Theme
 
-	return ws.drawSettingCard(gtx, title, desc, func(gtx C) D {
+	return ws.drawSettingCardStacked(gtx, title, desc, func(gtx C) D {
 		var children []layout.FlexChild
 
 		// 1. 8 Rounded Color Chip Swatches (26x26dp)
 		for i := 0; i < len(swatches) && i < len(swatchBtns); i++ {
 			idx := i
 			swHex := swatches[i]
-			swCol, _ := parseHexColor(swHex, p.SignalAmber)
+			swCol, _, _ := parseHexColor(swHex, p.SignalAmber)
 			selected := strings.EqualFold(currentHex, swHex)
 
 			children = append(children,
@@ -1396,7 +1715,7 @@ func (ws *WorkstationApp) drawColorPickerCard(
 		}
 
 		// 2. Active Color Preview Chip + #RRGGBB Input + [적용]
-		curCol, _ := parseHexColor(currentHex, p.SignalAmber)
+		curCol, _, _ := parseHexColor(currentHex, p.SignalAmber)
 		children = append(children,
 			layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 			layout.Rigid(func(gtx C) D {
@@ -1473,6 +1792,22 @@ func (ws *WorkstationApp) buildEditingSettingsRows() []func(gtx C) D {
 							return DrawChoicePill(gtx, th, &ui.btnNewBufSizes[3], settingNewBufSizeLabels[3], s.NewBufferSize == 4096)
 						}),
 					)
+				},
+			)
+		},
+		func(gtx C) D {
+			desc := "Windows 탐색기에서 모든 파일 우클릭 시 'AGY-HEX로 열기' 메뉴를 현재 사용자(HKCU)에 등록합니다 (관리자 권한 불필요)."
+			if ui.explorerMenuMsg != "" {
+				desc = ui.explorerMenuMsg
+			}
+			return ws.drawSettingCard(gtx,
+				"Windows 탐색기 우클릭 메뉴 ('AGY-HEX로 열기')",
+				desc,
+				func(gtx C) D {
+					if !platform.ExplorerContextMenuSupported() {
+						return DrawLabel(gtx, th, "Windows 전용 기능", unit.Sp(11), InstrumentColors.TextMuted, false)
+					}
+					return DrawToggleSwitch(gtx, th, &ui.btnExplorerCtxMenu, ui.explorerMenuReg, "등록됨 (ON)", "미등록 (OFF)")
 				},
 			)
 		},
@@ -1578,7 +1913,7 @@ func (ws *WorkstationApp) buildForensicsSettingsRows() []func(gtx C) D {
 			)
 		},
 		func(gtx C) D {
-			return ws.drawSettingCard(gtx,
+			return ws.drawSettingCardStacked(gtx,
 				"ZIP Deflate 해제 안전 제한 (Zip-Bomb 방어)",
 				fmt.Sprintf("ZIP 체크섬 검증 시 허용할 최대 비압축 출력 크기(%d~%d MiB)와 최대 압축비(%d:1~%d:1)입니다. 안전상 무제한 옵션은 제공하지 않습니다.",
 					checksum.MinZIPMaxDecompMiB, checksum.MaxZIPMaxDecompMiB, checksum.MinZIPMaxCompRatio, checksum.MaxZIPMaxCompRatio),

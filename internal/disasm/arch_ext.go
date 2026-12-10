@@ -19,8 +19,12 @@ var mipsRegNames = [32]string{
 	"$t8", "$t9", "$k0", "$k1", "$gp", "$sp", "$fp", "$ra",
 }
 
-// DisassembleRISCV decodes fixed-width 32-bit RISC-V (RV32I/RV64I/M) instructions.
+// DisassembleRISCV decodes fixed-width 32-bit RISC-V (RV64I/M) instructions.
 func DisassembleRISCV(data []byte, baseOffset int, maxInstructions int) []Instruction {
+	return disassembleRISCV(data, baseOffset, maxInstructions, true)
+}
+
+func disassembleRISCV(data []byte, baseOffset int, maxInstructions int, is64 bool) []Instruction {
 	if maxInstructions <= 0 {
 		maxInstructions = 128
 	}
@@ -29,7 +33,7 @@ func DisassembleRISCV(data []byte, baseOffset int, maxInstructions int) []Instru
 	for ; i+4 <= len(data) && len(out) < maxInstructions; i += 4 {
 		raw := data[i : i+4]
 		w := binary.LittleEndian.Uint32(raw)
-		out = append(out, decodeOneRISCV(raw, w, baseOffset+i))
+		out = append(out, decodeOneRISCV(raw, w, baseOffset+i, is64))
 	}
 	for ; i < len(data) && len(out) < maxInstructions; i++ {
 		out = append(out, makeRawDB(data[i:i+1], baseOffset+i))
@@ -37,7 +41,7 @@ func DisassembleRISCV(data []byte, baseOffset int, maxInstructions int) []Instru
 	return out
 }
 
-func decodeOneRISCV(raw []byte, w uint32, addr int) Instruction {
+func decodeOneRISCV(raw []byte, w uint32, addr int, is64 bool) Instruction {
 	if w == 0x00000013 {
 		return finish(raw, addr, "nop", "", "NOP", "addi zero, zero, 0")
 	}
@@ -74,9 +78,9 @@ func decodeOneRISCV(raw []byte, w uint32, addr int) Instruction {
 		off := int32(rawImm<<11) >> 11
 		target := addr + int(off)
 		if rd == 0 {
-			return finish(raw, addr, "j", fmt.Sprintf("0x%08X", target), "FLOW", fmt.Sprintf("pc%+d", off))
+			return finish(raw, addr, "j", formatTargetAddr(target, is64), "FLOW", fmt.Sprintf("pc%+d", off))
 		}
-		return finish(raw, addr, "jal", fmt.Sprintf("%s, 0x%08X", riscvRegNames[rd], target), "FLOW", fmt.Sprintf("call pc%+d", off))
+		return finish(raw, addr, "jal", fmt.Sprintf("%s, %s", riscvRegNames[rd], formatTargetAddr(target, is64)), "FLOW", fmt.Sprintf("call pc%+d", off))
 	case 0x67: // JALR
 		if funct3 != 0 {
 			break
@@ -95,17 +99,17 @@ func decodeOneRISCV(raw []byte, w uint32, addr int) Instruction {
 		rawImm := (imm12 << 12) | (imm11 << 11) | (imm10_5 << 5) | (imm4_1 << 1)
 		off := int32(rawImm<<19) >> 19
 		target := addr + int(off)
-		return finish(raw, addr, brNames[funct3], fmt.Sprintf("%s, %s, 0x%08X", riscvRegNames[rs1], riscvRegNames[rs2], target), "FLOW", fmt.Sprintf("pc%+d", off))
+		return finish(raw, addr, brNames[funct3], fmt.Sprintf("%s, %s, %s", riscvRegNames[rs1], riscvRegNames[rs2], formatTargetAddr(target, is64)), "FLOW", fmt.Sprintf("pc%+d", off))
 	case 0x03: // Load
 		ldNames := [8]string{"lb", "lh", "lw", "ld", "lbu", "lhu", "lwu", ""}
-		if ldNames[funct3] == "" {
+		if ldNames[funct3] == "" || (!is64 && (funct3 == 3 || funct3 == 6)) {
 			break
 		}
 		imm := int32(w) >> 20
 		return finish(raw, addr, ldNames[funct3], fmt.Sprintf("%s, %d(%s)", riscvRegNames[rd], imm, riscvRegNames[rs1]), "MEM", "Memory load")
 	case 0x23: // Store
 		stNames := [8]string{"sb", "sh", "sw", "sd", "", "", "", ""}
-		if stNames[funct3] == "" {
+		if stNames[funct3] == "" || (!is64 && funct3 == 3) {
 			break
 		}
 		imm := int32(((w>>25)<<5)|((w>>7)&0x1F)) << 20 >> 20
@@ -118,7 +122,7 @@ func decodeOneRISCV(raw []byte, w uint32, addr int) Instruction {
 		case 0:
 			return finish(raw, addr, "addi", fmt.Sprintf("%s, %s, %d", riscvRegNames[rd], riscvRegNames[rs1], imm), "ALU", "")
 		case 1:
-			if funct6 != 0x00 {
+			if funct6 != 0x00 || (!is64 && shamt >= 32) {
 				break
 			}
 			return finish(raw, addr, "slli", fmt.Sprintf("%s, %s, %d", riscvRegNames[rd], riscvRegNames[rs1], shamt), "ALU", "")
@@ -129,6 +133,9 @@ func decodeOneRISCV(raw []byte, w uint32, addr int) Instruction {
 		case 4:
 			return finish(raw, addr, "xori", fmt.Sprintf("%s, %s, %d", riscvRegNames[rd], riscvRegNames[rs1], imm), "ALU", "")
 		case 5:
+			if !is64 && shamt >= 32 {
+				break
+			}
 			if funct6 == 0x00 {
 				return finish(raw, addr, "srli", fmt.Sprintf("%s, %s, %d", riscvRegNames[rd], riscvRegNames[rs1], shamt), "ALU", "")
 			}
@@ -295,16 +302,16 @@ func decodeOneMIPS32(raw []byte, w uint32, addr int) Instruction {
 			}
 		}
 	case 0x02: // J
-		target := (addr &^ 0x0FFFFFFF) | int((w&0x03FFFFFF)<<2)
+		target := (uint32(addr+4) &^ 0x0FFFFFFF) | ((w & 0x03FFFFFF) << 2)
 		return finish(raw, addr, "j", fmt.Sprintf("0x%08X", target), "FLOW", "Jump")
 	case 0x03: // JAL
-		target := (addr &^ 0x0FFFFFFF) | int((w&0x03FFFFFF)<<2)
+		target := (uint32(addr+4) &^ 0x0FFFFFFF) | ((w & 0x03FFFFFF) << 2)
 		return finish(raw, addr, "jal", fmt.Sprintf("0x%08X", target), "FLOW", "Jump and link")
 	case 0x04: // BEQ
-		target := addr + 4 + int(imm16)*4
+		target := uint32(addr + 4 + int(imm16)*4)
 		return finish(raw, addr, "beq", fmt.Sprintf("%s, %s, 0x%08X", mipsRegNames[rs], mipsRegNames[rt], target), "FLOW", "")
 	case 0x05: // BNE
-		target := addr + 4 + int(imm16)*4
+		target := uint32(addr + 4 + int(imm16)*4)
 		return finish(raw, addr, "bne", fmt.Sprintf("%s, %s, 0x%08X", mipsRegNames[rs], mipsRegNames[rt], target), "FLOW", "")
 	case 0x08:
 		return finish(raw, addr, "addi", fmt.Sprintf("%s, %s, %d", mipsRegNames[rt], mipsRegNames[rs], imm16), "ALU", "")
@@ -319,7 +326,9 @@ func decodeOneMIPS32(raw []byte, w uint32, addr int) Instruction {
 	case 0x0E:
 		return finish(raw, addr, "xori", fmt.Sprintf("%s, %s, 0x%X", mipsRegNames[rt], mipsRegNames[rs], uimm16), "ALU", "")
 	case 0x0F:
-		return finish(raw, addr, "lui", fmt.Sprintf("%s, 0x%X", mipsRegNames[rt], uimm16), "MEM", "Load upper immediate")
+		if rs == 0 {
+			return finish(raw, addr, "lui", fmt.Sprintf("%s, 0x%X", mipsRegNames[rt], uimm16), "MEM", "Load upper immediate")
+		}
 	case 0x20:
 		return finish(raw, addr, "lb", fmt.Sprintf("%s, %d(%s)", mipsRegNames[rt], imm16, mipsRegNames[rs]), "MEM", "")
 	case 0x21:

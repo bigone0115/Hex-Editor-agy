@@ -2,6 +2,105 @@
 
 All notable changes to **HeX_Editor_agy (AGY-HEX Go Native Workstation)** are documented in this file.
 
+## [4.2.0] - 2026-12-10
+
+### Added & Improved
+- **Productivity, Navigation & Command Palette (`internal/buffer`, `internal/ui`)**:
+  - Added single-Undo `BinaryBuffer.OverwriteExtend`, Jump History (`Alt+←`/`Alt+→` + toolbar `◀`/`▶`), horizontal Hex canvas scrolling (`Shift+Wheel`, pinned offset gutter), Select Block drawer (length/end-offset, file extract, slice to new tab), expanded 11-item context menu, and searchable Command Palette (`Ctrl+Shift+P`) + Shortcut Help (`F1`).
+  - Added Expression & Bitwise Calculator drawer (`internal/analyzer/calc.go`: `cur`/`sel`/`size`/`u8..u64`, `+ - * / % << >> & | ^ ~`, HEX/DEC/BIN/BE32, jump to offset).
+- **Live RAM Value Scanner, Async Progress & Watchlist (`internal/platform/memscan.go`, `internal/ui/system_modal.go`)**:
+  - Added First Scan / Next Scan (12 encodings, 5 filter ops, 64 MiB / 1000 hit safety caps), async worker with live progress bar and Cancel (`FirstScanProcessMemoryCtx`), plus Live Watchlist (0.5s auto-refresh + 2-step safe `VerifyAndPatchProcessMemory` patching).
+- **Templates, Protocol Decoders & Live Editor (`internal/templates`, `internal/ui/template_editor_modal.go`)**:
+  - Added built-in Live Structure Template Editor modal (`.hexpat` / C `.h` auto-transpiler with presets, Ctrl+Enter apply, atomic save).
+  - Added built-in parsers for **PDF, MP4/ISOBMFF, Android DEX, WebAssembly (WASM), ASN.1/DER (X.509/OID)**, and schema-less **Protobuf Raw Wire Decoder**.
+- **Reverse Engineering, Visualization & Crypto Statistics (`internal/disasm`, `internal/analyzer`, `internal/ui`)**:
+  - Added lightweight Basic Block CFG summary view (`[CFG 블록]`), inline branch jump buttons (`→ 0x...`), hover tooltip XREF/symbol integration, interactive Raw Pixel preview click-to-jump + `1x/2x/4x` zoom + atomic PNG export, and Strings encoding filter (`전체/ASCII/UTF-16`) + atomic CSV/TXT export.
+  - Added Custom Byte Highlight Rules (`Auto-Colorizer` persisted in `user_settings.json`) and Split Diff Sync/Independent Scroll toggle + byte-shift alignment (`-16 / -1 / 0 / +1 / +16`).
+  - Added Chi-Square (χ²), Arithmetic Mean, Serial Correlation, Monte Carlo Pi estimation, and randomness verdict to Entropy analysis (`AnalyzeDistribution` / `AnalyzeDistributionReader`).
+- **Crash Recovery, Single-File HTML Report & Cross-Platform (`internal/project/recovery.go`, `internal/cli/html_report.go`, `internal/platform`)**:
+  - Added atomic Crash Recovery autosave (`configs/recovery/autosave.json`, 4 MiB patch cap) with startup restore/discard banner.
+  - Added self-contained single-file HTML Forensic Report with inline SVG entropy profile (`--cli --format html` & GUI export).
+  - Added `!windows` POSIX `mmap`, Linux `/proc` & Unix dialog/clipboard backends, and Windows Explorer context menu (`HKCU` "AGY-HEX로 열기") toggle in Settings.
+
+## [4.0.0] - 2026-12-10
+
+### Added & Improved
+- **Unbounded Virtualized UI Click Pool (`internal/ui/click_pool.go`)**:
+  - Eliminated the fixed `256`-row UI click truncation across all scrollable docks and console tabs (Structures, Bookmarks, History Timeline, Strings, Disassembler, Search, Diff, Struct Diff, YARA, Carving, High-Entropy Spans, PE Findings/Heuristics, IOC, Symbols, and XREFs) with O(visible rows) bounded memory pooling.
+- **Modularized `panels.go` & 4-Category Grouped Bottom Dock (`internal/ui/panels*.go`)**:
+  - Split the ~3,500-line `panels.go` monolith into `panels.go`, `panels_docks.go`, `panels_bottom.go`, and `panels_search_diff.go`.
+  - Grouped the 14 bottom console tabs into 4 clean category pills (**기본 분석 · 탐색·비교 · 역공학 · 포렌식·보안**) with per-category last-tab memory and 100% tab-index (`0..13`) backwards compatibility.
+- **Sliding-Window Resync Binary Diff (`internal/diff/resync.go`, `internal/ui/panels_search_diff.go`)**:
+  - Added anchor-based resynchronization diff (`CompareResync` / `CompareResyncReader`) detecting true `INSERTED`, `DELETED`, and `MODIFIED` blocks with independent Left/Right offsets and post-resync similarity percentage, wired into Diff tab (`재동기화:ON/OFF`), Split Diff dual-offset jump, `F7`/`Shift+F7` navigation, and single-Undo hunk merge (`InsertBytes`/`DeleteRange`/`WriteBytes`).
+- **Floating Hover Inspection Tooltip Card & Smart Drag-and-Drop (`internal/ui/hex_canvas.go`, `app_window.go`)**:
+  - Added an auto-flipping dark-instrument floating tooltip card near the hovered byte showing offset, hex/dec/ASCII, live `u16`/`u32` LE peek, and matching bookmark/leaf template field annotations.
+  - Upgraded Win32 Drag & Drop to auto-route `.agyproj` sessions, `.hexpat` templates, `.yar`/`.yara` rules, and binary files while cleanly skipping dropped directories.
+- **Real-World `.hexpat` Template Compatibility (`internal/templates/script_engine.go`)**:
+  - Added explicit `@ offset` placement, `union Name { ... };`, `using Alias = Type;` / `typedef`, `#pragma endian big|little`, `import` headers, C-style suffix arrays (`u8 magic[4];`), per-field `le`/`be` qualifiers, `$` current-offset / `sizeof($)` / `sizeof(field)`, signed `s8..s64`/`float`/`double` aliases, and bitwise operators (`&`, `|`, `^`, `<<`, `>>`).
+- **Itanium ABI Substitution Demangler & Real Compiler x86-64 Disassembler Coverage (`internal/demangle`, `internal/disasm`)**:
+  - Fixed Itanium C++ ABI 5.1.8 substitution table indexing (`S_`, `S0_`, `S1_`...) and added `std::` template parameter & MSVC concrete return/parameter signature decoding.
+  - Added `fs:`/`gs:` segment override prefixes, `lock` atomic prefix, `movsxd`, `cdqe`/`cwde`/`cbw`, `xchg`, `rep movsq`/`stosq`, 8-bit `mov`/`alu`/`cmp`/`test`/`shift`/`inc`/`dec`/`mul`/`div`, and SSE scalar/packed FP (`xorps`/`xorpd`, `ucomiss`/`ucomisd`, `add/mul/sub/div ss/sd/ps/pd`, `movd`/`movq`).
+- **Real-World Binary Dogfooding & Responsive 1100×680 UI QA (`internal/cli/dogfood_test.go`, `internal/ui/ui_visual_qa_test.go`)**:
+  - Added automated dogfooding tests against real PE64 (`notepad.exe`), PNG (`icon_brand.png`), and shifted firmware binaries plus multi-resolution (`1480×900` & `1100×680`) layout verification.
+  - Fixed 4 minimum-width toolbar clipping issues across Left Dock Bookmarks, Diff, Disassembler, and Search/Replace panels, and hardened Win32 async screenshot capture fallback.
+
+## [3.7.0] - 2026-12-10
+
+### Added
+- **Template Script `struct` / `enum` / `bitfield` Support (`internal/templates/script_engine.go`)**:
+  - Added reusable `struct Name { ... };` (including nested structs and `TypeName[N]` arrays with recursion depth cap `16`), `enum Name [: base] { ... };` symbol decoding + inline editability, and LSB-first `bitfield Name [: u8|u16|u32|u64] { member : bits; };` unpacking.
+- **Multi-Encoding Hex Canvas Text Column (`internal/ui/text_encoding.go`, `hex_canvas.go`, `app_toolbar.go`)**:
+  - Added cycleable `ASCII`, `UTF-8` (Korean/Unicode multi-byte aligned cells), `UTF-16LE` (Hangul + surrogate pairs), `EBCDIC` (IBM CP037), and `LATIN-1` rendering in the right text column.
+- **Typed Numeric & UTF-16 Streaming Search + `F3` Navigation (`internal/search/typed_search.go`, `internal/ui`)**:
+  - Added 256 KiB streaming `SearchValueReader` (`int16/32/64`, `uint16/32/64`, `float32/64` LE/BE with tolerance) and `SearchUTF16Reader` (LE/BE, ASCII case-insensitive folding), 9-mode Search tab selector, and global `F3`/`Shift+F3` match jumping.
+- **Pure Go C++ & Rust Symbol Demangler (`internal/demangle`, `internal/xref`, `internal/ui/xref_tab.go`)**:
+  - Added zero-dependency demangling for Itanium C++ (`_Z...`), MSVC C++ (`?...`), Rust Legacy (`_ZN...17h...E`), and Rust v0 (`_R...`) symbols with `DLL!` prefix preservation, automatically wired into symbol extraction, XREF details, and UI filtering.
+- **Multi-Stage Crypto/Decode Pipeline (`internal/crypto/pipeline.go`, `internal/ui/v31_tabs.go`)**:
+  - Added sequential transform chaining (`ExecutePipeline`, up to 8 steps, 32 MiB intermediate cap, per-stage trace) with `[+파이프]`, `[B64→Zlib]` preset, `[체인 실행]`, `[마지막 제거]`, and direct patch/new-tab output.
+- **Commercial-Grade Data Inspector Types (`internal/inspector`)**:
+  - Added `float16 (IEEE Half)`, `bfloat16`, `ULEB128`, `SLEB128`, `IPv6 (16B)`, `OLE Date (double)`, `Mac HFS+ Time`, and `Bit Flags (b7..b0)` decoding with bidirectional encoding for `float16`, `bfloat16`, `ULEB128`, `SLEB128`, and `IPv6`.
+- **Binary Diff Similarity Stats, `F7` Jump & Hunk Merge (`internal/diff`, `internal/ui`)**:
+  - Added zero-materialization streaming `diff.ComputeStatsReader` (`SimilarityPct`, matching/different bytes, length delta), global `F7`/`Shift+F7` diff navigation, and atomic single-Undo `[우→좌 병합]`/`[좌→우 병합]` hunk copying with ReadOnly and 4 MiB caps.
+- **Undo/Redo History Timeline & Bookmark Comments/CSV/JSON (`internal/buffer/history_bookmarks.go`, `internal/ui`)**:
+  - Added `HistorySnapshot()` / `RollbackToUndoDepth(depth)` interactive Right Dock history timeline and Left Dock inline bookmark label/comment editing with atomic RFC 4180 CSV & JSON export/import (`SaveBookmarksFile`/`LoadBookmarksFile`/`MergeBookmarks`).
+- **Hex Canvas Mouse Hover Inspection (`internal/ui/hex_canvas.go`, `app_window.go`)**:
+  - Added live mouse-hover paired Hex↔Text cell highlighting and status-bar telemetry showing byte offset/hex/dec/ASCII along with matching Bookmark labels and deepest leaf template fields.
+- **DAG Nested Checksum Topological Cascade Repair (`internal/checksum`)**:
+  - Upgraded `ApplyRepairs` to sort acyclic nested checksums (inner → outer) via Kahn's topological sort and recompute outer fields over zero-copy `overlayReaderAt` snapshots in a single atomic `WriteBatch` (single Undo/Redo), while preserving cycle, overlap, `readonly`, and `exclude_self=false` safety blocks.
+- **Large-File Streaming Diff & Patch Generation (`internal/diff`, `internal/patch`, `internal/ui`)**:
+  - Added streaming 64 KiB `diff.CompareReader` and `patch.ExtractHunksReader` / `CreateIPSReader` / `CreateBPSReader` / `CreateBSDiffReader` and wired UI Diff, Split Diff, and Patch Export tabs directly to `BinaryBuffer` (`io.ReaderAt`) with zero full-file Piece Table materialization.
+- **YARA Grammar Extensions & `pe` Module (`internal/yara`)**:
+  - Added `import "pe"`, hex alternations `( AA | BB CC )` (nested up to depth 8), custom `xor(key)` / `xor(min-max)` ranges, `at <expr>` / `in (<lo>..<hi>)` condition modifiers, string equality operators, and lazy-cached `pe.*` attributes/methods (`is_pe`, `machine`, `number_of_sections`, `timestamp`, `entry_point`, `entry_point_rva`, `is_64bit()`, `is_32bit()`, `imports(...)`, `exports(...)`, `sections[i].*`).
+- **Disassembler Coverage, Branch Labels & Operand Coloring (`internal/disasm`, `internal/ui`)**:
+  - Extended x86/x86-64 decoding (`0F 1F` multi-byte `nop`, `popcnt`, `tzcnt`, `lzcnt`, `crc32`, `movbe`, `pshufb`, `aesimc`/`aesenc`/`aesenclast`/`aesdec`/`aesdeclast`) and ARM64 FP/SIMD decoding (`ldr`/`str` `b`/`h`/`s`/`d`/`q`, scalar `fmov`/`fadd`/`fsub`/`fmul`/`fdiv`, NEON `eor`/`movi`).
+  - Added internal branch target label annotations (`loc_XXXX`) and per-token operand syntax highlighting (`TokenizeOperands`) in the Disassembler tab.
+- **Streaming Regex Search, Canvas Multi-Match Highlight & Batch Bookmarks (`internal/search`, `internal/ui`)**:
+  - Added 1 MiB sliding-window `search.SearchRegexReader` with zero-length match protection, simultaneous `HexCanvas` & minimap highlight overlays (`SetSearchSpans` / `ClearSearchSpans`, auto-cleared on buffer mutation), and deduplicated/capped `[일괄 북마크]` actions across Search, IOC, and Carving tabs.
+- **Cooperative Async Cancellation, Progress Readouts & External File Change Detection (`internal/ui`)**:
+  - Added cooperative `context.Context` cancellation, throttled `%` progress readouts (`progressReaderAt`), `[취소]` buttons, and buffer-close cancellation across background forensics, hashes, IOC, Carving, PE Analysis, and YARA workers.
+  - Added throttled disk `ModTime`/`Size` monitoring (`CheckExternalChange`) with a non-intrusive reload/dismiss alert banner (`reloadTabFromDisk`) that safeguards unsaved edits.
+- **Release Packaging Workflow (`.github/workflows/release.yml`)**:
+  - Added tag-driven (`v*`) Windows amd64 release pipeline running `go vet`, `-race` tests, No-CGO stripped GUI build, CLI smoke verification, portable zip packaging, and `SHA256SUMS.txt` generation.
+- **Inline Structure Field Editing with Auto-Checksum Cascade (`internal/templates/inline_edit.go`, `internal/checksum`, Left Dock)**:
+  - Enabled editing parsed built-in (PNG/PE/ELF/AGY) and custom JSON/`.hexpat` primitive fields directly inside the Left Dock structure tree with automatic endian encoding, `ApplyEditWithCascade` DAG checksum recomputation, and single-step Undo/Redo.
+- **Multi-Architecture Inline Assembly Patcher & Branch Inverter (`internal/disasm/patcher.go`, Disassembler Tab)**:
+  - Added 1-click conditional branch inversion (`JE↔JNE`, `B.EQ↔B.NE`, `CBZ↔CBNZ`, `BEQ↔BNE`), unconditional JMP conversion with displacement compensation, `RET 0`/`RET 1` quick patches, and a compound inline assembler with slot-overflow guards and automatic architecture-native NOP padding.
+- **Cross-Reference (XREF) Engine & Symbol Navigator (`internal/xref`, Bottom Dock Tab 12)**:
+  - Added streaming symbol extraction (PE Entry/Export/Import IAT, ELF `SHT_SYMTAB`/`SHT_DYNSYM` functions, strings) and executable-section XREF indexing (`CALL`, `JMP`, `LEA_RIP`, `CALL_IAT`, `PUSH_IMM`, `BL`, `ADRP+ADD`) with click-to-jump navigation and cursor-offset XREF lookup.
+- **Portable Analysis Session Projects (`.agyproj`, `internal/project`, Extra Toolbar)**:
+  - Added atomic save/restore of open binary tabs, streaming SHA-256 drift warnings, cursor/selection/view settings, bookmarks, custom templates, YARA rules, disassembler architecture, and Split Diff pairings.
+- **Extended Binary Format Parsers & Parameterized Custom Checksums (`internal/templates/parsers_ext.go`, `internal/checksum/custom_crc.go`)**:
+  - Added built-in structure parsers for **PCAP**, **PCAPNG**, **Windows LNK**, **Windows Prefetch (`SCCA`/`MAM`)**, **Mach-O (32/64/FAT)**, **PE Authenticode (PKCS#7)**, and **ELF `.dynamic`/`.got`/`.plt`**.
+  - Added Rocksoft parameterized custom CRC (`width` 8/16/32/64, `poly`, `init`, `xorout`, `refin`, `refout`), `CRC-64/ECMA`, `CRC-64/ISO`, and `SHA-256` support across JSON and `.hexpat` checksum declarations.
+- **Byte Visualization Studio (`internal/analyzer/visual.go`, Bottom Dock Tab 13)**:
+  - Added GPU-cached Raw Pixel Preview (`Gray8`, `RGB565`, `RGB888`, `RGBA8888`, `Byte Heatmap`) and 256×256 2D Byte Digram transition plots with automatic density classification.
+- **CLI Forensics Extensions (`internal/cli`, `cmd/hex-editor-agy/main.go`)**:
+  - Added `--format sarif` (OASIS SARIF 2.1.0 for GitHub Code Scanning), `--template <path>` (custom template + checksum evaluation), `--diff` (streaming byte + structure-aware diff), and directory/`--recursive` batch scanning.
+
+### Changed & Fixed
+- **Modularized `internal/ui/app_window.go`**: Split the ~4,000-line monolith cleanly within `package ui` into `app_window.go`, `app_tabs.go`, `app_toolbar.go`, and `app_modals.go` with full API/shortcut preservation.
+- **Core Stability & Security Hardening (Phases 1–6)**: Hardened buffer bounds/error handling, template/script parser edge cases, YARA/search/disasm boundary safety, checksum/diff/patch/carve/PE/IOC overflow and resource caps, and UI modal/tab/state isolation across all 18 packages.
+
 ## [3.6.0] - 2026-12-03
 
 ### Added

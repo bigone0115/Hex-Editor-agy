@@ -10,10 +10,17 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	maxInMemoryFallbackBytes = 64 * 1024 * 1024 // Refuse full os.ReadFile fallback above 64 MiB if mmap fails
+	maxBulkEditBytes         = 64 * 1024 * 1024 // Cap single FillRange/ApplyBitwise span to prevent OOM
 )
 
 // ModifiedSpan represents a contiguous range of modified bytes along with their original snapshot values.
@@ -36,10 +43,11 @@ type Bookmark struct {
 type EditKind string
 
 const (
-	EditOverwrite      EditKind = "overwrite"
-	EditBatchOverwrite EditKind = "batch_overwrite"
-	EditInsert         EditKind = "insert"
-	EditDelete         EditKind = "delete"
+	EditOverwrite       EditKind = "overwrite"
+	EditOverwriteExtend EditKind = "overwrite_extend"
+	EditBatchOverwrite  EditKind = "batch_overwrite"
+	EditInsert          EditKind = "insert"
+	EditDelete          EditKind = "delete"
 )
 
 // PatchOp describes one contiguous overwrite span in a multi-span atomic Undo batch.
@@ -84,6 +92,7 @@ type BinaryBuffer struct {
 	savedUndoDepth   int
 	dirtySpans       []dirtySpan
 	unsaved          bool
+	closed           bool
 	Bookmarks        []Bookmark
 	Revision         uint64
 	SourceKind       string // "", "RAM", "DISK"
@@ -139,8 +148,9 @@ func FromFile(path string) (*BinaryBuffer, error) {
 	if err != nil {
 		absPath = path
 	}
-	if st, err := os.Stat(absPath); err == nil && st.Size() >= mmapThresholdBytes {
-		if mapped, backing, merr := openMmapReadOnly(absPath, st.Size()); merr == nil && backing != nil {
+	if st, err := os.Stat(absPath); err == nil && !st.IsDir() && st.Size() >= mmapThresholdBytes {
+		mapped, backing, merr := openMmapReadOnly(absPath)
+		if merr == nil && backing != nil {
 			return &BinaryBuffer{
 				pt:        newPieceTable(mapped),
 				mmap:      backing,
@@ -150,6 +160,9 @@ func FromFile(path string) (*BinaryBuffer, error) {
 				Revision:  1,
 			}, nil
 		}
+		if merr != nil && st.Size() > maxInMemoryFallbackBytes {
+			return nil, fmt.Errorf("대용량 파일(%d MB) 메모리 매핑 실패: %w", st.Size()/(1024*1024), merr)
+		}
 	}
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
@@ -158,7 +171,7 @@ func FromFile(path string) (*BinaryBuffer, error) {
 	return New(raw, absPath), nil
 }
 
-// Close releases any OS memory-mapped file handles held by the buffer.
+// Close releases any OS memory-mapped file handles held by the buffer and marks it closed.
 func (b *BinaryBuffer) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -166,9 +179,57 @@ func (b *BinaryBuffer) Close() {
 		b.mmap.Close()
 		b.mmap = nil
 		b.IsMapped = false
-		b.pt = nil
-		b.data = nil
 	}
+	b.pt = nil
+	b.data = nil
+	b.undoStack = nil
+	b.redoStack = nil
+	b.dirtySpans = nil
+	b.unsaved = false
+	b.closed = true
+	b.Revision++
+}
+
+// IsClosed reports whether Close() has been called on this buffer.
+func (b *BinaryBuffer) IsClosed() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.closed
+}
+
+// GetFilePath returns the buffer's current backing file path safely under RLock.
+func (b *BinaryBuffer) GetFilePath() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.FilePath
+}
+
+// AddBookmark appends a bookmark safely under the buffer lock.
+func (b *BinaryBuffer) AddBookmark(bm Bookmark) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.Bookmarks = append(b.Bookmarks, bm)
+}
+
+// RemoveBookmark removes the bookmark at idx safely under the buffer lock.
+func (b *BinaryBuffer) RemoveBookmark(idx int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || idx < 0 || idx >= len(b.Bookmarks) {
+		return false
+	}
+	b.Bookmarks = append(b.Bookmarks[:idx], b.Bookmarks[idx+1:]...)
+	return true
+}
+
+// BookmarksSnapshot returns a thread-safe copy of the buffer's bookmarks.
+func (b *BinaryBuffer) BookmarksSnapshot() []Bookmark {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return cloneBookmarks(b.Bookmarks)
 }
 
 // CreateEmpty allocates a zero-filled BinaryBuffer of the requested byte size.
@@ -333,18 +394,23 @@ func (b *BinaryBuffer) MaterializeCount() int64 {
 	return b.materializeCount.Load()
 }
 
-// Bytes returns a contiguous read-only byte view.
-// For an unedited mmap+PieceTable buffer this returns the zero-copy mmap slice directly.
+// Bytes returns a contiguous immutable copy of the buffer contents.
+// Prefer ReadAt/GetSlice on large mmap+PieceTable buffers to avoid full materialization.
 func (b *BinaryBuffer) Bytes() []byte {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	if b.closed {
+		return nil
+	}
 	if b.pt != nil {
 		if !b.pt.isPristine() {
 			b.materializeCount.Add(1)
 		}
 		return b.pt.Materialize()
 	}
-	return b.data
+	out := make([]byte, len(b.data))
+	copy(out, b.data)
+	return out
 }
 
 // ReadAt implements io.ReaderAt safely under RLock without materializing the full Piece Table.
@@ -415,10 +481,55 @@ func (b *BinaryBuffer) SectorSize() uint32 {
 func (b *BinaryBuffer) ModifiedSpans() []ModifiedSpan {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if len(b.dirtySpans) == 0 {
+	if b.closed {
 		return nil
 	}
 	total := b.lenLocked()
+
+	// For live RAM snapshots, compare directly against SourceOrig so length mismatches,
+	// Undo/Redo after CommitRAMSpans, and overwrite-back-to-original are always exact.
+	if b.SourceKind == "RAM" {
+		if len(b.SourceOrig) != total {
+			if total == 0 && len(b.SourceOrig) == 0 {
+				return nil
+			}
+			// Return a sentinel span with nil OrigData so VerifyAndPatchProcessMemory
+			// explicitly rejects the length mismatch instead of silently patching shifted offsets.
+			return []ModifiedSpan{{
+				Offset:   0,
+				OrigData: nil,
+				NewData:  b.getSliceLocked(0, total),
+			}}
+		}
+		cur := b.getSliceLocked(0, total)
+		var spans []ModifiedSpan
+		i := 0
+		for i < total {
+			if cur[i] == b.SourceOrig[i] {
+				i++
+				continue
+			}
+			s := i
+			for i < total && cur[i] != b.SourceOrig[i] {
+				i++
+			}
+			length := i - s
+			origCopy := make([]byte, length)
+			copy(origCopy, b.SourceOrig[s:i])
+			newCopy := make([]byte, length)
+			copy(newCopy, cur[s:i])
+			spans = append(spans, ModifiedSpan{
+				Offset:   s,
+				OrigData: origCopy,
+				NewData:  newCopy,
+			})
+		}
+		return spans
+	}
+
+	if len(b.dirtySpans) == 0 {
+		return nil
+	}
 	spans := make([]ModifiedSpan, 0, len(b.dirtySpans))
 	for _, sp := range b.dirtySpans {
 		s := sp.start
@@ -452,8 +563,11 @@ func (b *BinaryBuffer) ModifiedSpans() []ModifiedSpan {
 func (b *BinaryBuffer) CommitRAMSpans(spans []ModifiedSpan) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	for _, sp := range spans {
-		if sp.Offset+len(sp.NewData) <= len(b.SourceOrig) {
+		if sp.Offset >= 0 && sp.Offset <= len(b.SourceOrig) && len(sp.NewData) <= len(b.SourceOrig)-sp.Offset {
 			copy(b.SourceOrig[sp.Offset:sp.Offset+len(sp.NewData)], sp.NewData)
 		}
 	}
@@ -710,8 +824,12 @@ func (b *BinaryBuffer) pushUndo(cmd EditCommand) {
 	}
 	b.undoStack = append(b.undoStack, cmd)
 	if len(b.undoStack) > maxUndoHistory {
-		trim := len(b.undoStack) - maxUndoHistory
+		oldLen := len(b.undoStack)
+		trim := oldLen - maxUndoHistory
 		copy(b.undoStack, b.undoStack[trim:])
+		for i := maxUndoHistory; i < oldLen; i++ {
+			b.undoStack[i] = EditCommand{}
+		}
 		b.undoStack = b.undoStack[:maxUndoHistory]
 		if b.savedUndoDepth >= 0 {
 			b.savedUndoDepth -= trim
@@ -721,6 +839,50 @@ func (b *BinaryBuffer) pushUndo(cmd EditCommand) {
 		}
 	}
 	b.redoStack = nil
+}
+
+func dirtySpansFromCommands(cmds []EditCommand, curLen int) []dirtySpan {
+	var out []dirtySpan
+	for _, c := range cmds {
+		switch c.Kind {
+		case EditOverwrite:
+			end := c.Offset + len(c.OldData)
+			if end > curLen {
+				end = curLen
+			}
+			out = addDirtyRange(out, c.Offset, end)
+		case EditOverwriteExtend:
+			end := c.Offset + len(c.NewData)
+			if end > curLen {
+				end = curLen
+			}
+			out = addDirtyRange(out, c.Offset, end)
+		case EditBatchOverwrite:
+			for _, sub := range c.BatchOps {
+				end := sub.Offset + len(sub.OldData)
+				if end > curLen {
+					end = curLen
+				}
+				out = addDirtyRange(out, sub.Offset, end)
+			}
+		case EditInsert:
+			// Undoing an insert leaves the junction around c.Offset diverged from saved state.
+			end := c.Offset + 1
+			if end > curLen {
+				end = curLen
+			}
+			if c.Offset < end {
+				out = addDirtyRange(out, c.Offset, end)
+			}
+		case EditDelete:
+			end := c.Offset + len(c.OldData)
+			if end > curLen {
+				end = curLen
+			}
+			out = addDirtyRange(out, c.Offset, end)
+		}
+	}
+	return out
 }
 
 // WriteByte overwrites a single byte at offset.
@@ -736,11 +898,14 @@ func (b *BinaryBuffer) WriteBytes(offset int, payload []byte, desc string) bool 
 }
 
 func (b *BinaryBuffer) writeBytesLocked(offset int, payload []byte, desc string) bool {
-	if b.ReadOnly || len(payload) == 0 || offset < 0 {
+	if b.closed || b.ReadOnly || len(payload) == 0 || offset < 0 {
 		return false
 	}
 	curLen := b.lenLocked()
 	if offset >= curLen {
+		if b.SourceKind == "RAM" {
+			return false
+		}
 		return b.insertBytesLocked(curLen, payload, desc)
 	}
 	writeLen := len(payload)
@@ -777,12 +942,60 @@ func (b *BinaryBuffer) writeBytesLocked(offset int, payload []byte, desc string)
 	return true
 }
 
+// OverwriteExtend atomically overwrites existing bytes from offset and extends past EOF
+// as a single Undo/Redo transaction. For RAM buffers, it falls back to in-bounds overwrite only.
+func (b *BinaryBuffer) OverwriteExtend(offset int, payload []byte, desc string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.ReadOnly || len(payload) == 0 || offset < 0 {
+		return false
+	}
+	curLen := b.lenLocked()
+	if offset >= curLen {
+		if b.SourceKind == "RAM" {
+			return false
+		}
+		return b.insertBytesLocked(curLen, payload, desc)
+	}
+	if offset+len(payload) <= curLen || b.SourceKind == "RAM" {
+		return b.writeBytesLocked(offset, payload, desc)
+	}
+
+	overlap := curLen - offset
+	oldSlice := b.getSliceLocked(offset, overlap)
+	newSlice := make([]byte, len(payload))
+	copy(newSlice, payload)
+	ext := newSlice[overlap:]
+
+	cmd := EditCommand{
+		Kind:          EditOverwriteExtend,
+		Offset:        offset,
+		OldData:       oldSlice,
+		NewData:       newSlice,
+		Description:   desc,
+		prevSpans:     cloneDirtySpans(b.dirtySpans),
+		prevBookmarks: cloneBookmarks(b.Bookmarks),
+	}
+	if b.pt != nil {
+		b.pt.Overwrite(offset, newSlice[:overlap])
+		b.pt.Insert(curLen, ext)
+	} else {
+		copy(b.data[offset:curLen], newSlice[:overlap])
+		b.data = append(b.data, ext...)
+	}
+	b.dirtySpans = addDirtyRange(b.dirtySpans, offset, offset+len(newSlice))
+	b.pushUndo(cmd)
+	b.unsaved = true
+	b.Revision++
+	return true
+}
+
 // WriteBatch atomically overwrites multiple spans as a single Undo/Redo transaction.
 // All offsets and lengths are validated before any mutation occurs.
 func (b *BinaryBuffer) WriteBatch(ops []PatchOp, desc string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.ReadOnly || len(ops) == 0 {
+	if b.closed || b.ReadOnly || len(ops) == 0 {
 		return false
 	}
 	curLen := b.lenLocked()
@@ -850,7 +1063,7 @@ func (b *BinaryBuffer) InsertBytes(offset int, payload []byte, desc string) bool
 }
 
 func (b *BinaryBuffer) insertBytesLocked(offset int, payload []byte, desc string) bool {
-	if b.ReadOnly || len(payload) == 0 {
+	if b.closed || b.ReadOnly || b.SourceKind == "RAM" || len(payload) == 0 {
 		return false
 	}
 	curLen := b.lenLocked()
@@ -894,7 +1107,7 @@ func (b *BinaryBuffer) DeleteRange(offset, length int, desc string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	curLen := b.lenLocked()
-	if b.ReadOnly || length <= 0 || offset < 0 || offset >= curLen {
+	if b.closed || b.ReadOnly || b.SourceKind == "RAM" || length <= 0 || offset < 0 || offset >= curLen {
 		return false
 	}
 	if length > curLen-offset {
@@ -934,12 +1147,15 @@ func (b *BinaryBuffer) FillRange(offset, length int, pattern []byte) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	curLen := b.lenLocked()
-	if b.ReadOnly || len(pattern) == 0 || length <= 0 || offset < 0 || offset >= curLen {
+	if b.closed || b.ReadOnly || len(pattern) == 0 || length <= 0 || offset < 0 || offset >= curLen {
 		return false
 	}
 	actualLen := length
 	if actualLen > curLen-offset {
 		actualLen = curLen - offset
+	}
+	if actualLen > maxBulkEditBytes {
+		return false
 	}
 	payload := make([]byte, actualLen)
 	for i := 0; i < actualLen; i++ {
@@ -953,12 +1169,15 @@ func (b *BinaryBuffer) ApplyBitwise(offset, length int, op string, operand byte)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	curLen := b.lenLocked()
-	if b.ReadOnly || length <= 0 || offset < 0 || offset >= curLen {
+	if b.closed || b.ReadOnly || length <= 0 || offset < 0 || offset >= curLen {
 		return false
 	}
 	actualLen := length
 	if actualLen > curLen-offset {
 		actualLen = curLen - offset
+	}
+	if actualLen > maxBulkEditBytes {
+		return false
 	}
 	src := b.getSliceLocked(offset, actualLen)
 	out := make([]byte, len(src))
@@ -1012,11 +1231,12 @@ func (b *BinaryBuffer) CanRedo() bool {
 func (b *BinaryBuffer) Undo() (int, int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.undoStack) == 0 {
+	if b.closed || b.ReadOnly || len(b.undoStack) == 0 {
 		return 0, 0, false
 	}
 	idx := len(b.undoStack) - 1
 	cmd := b.undoStack[idx]
+	b.undoStack[idx] = EditCommand{}
 	b.undoStack = b.undoStack[:idx]
 	curModified := cloneDirtySpans(b.dirtySpans)
 
@@ -1029,6 +1249,27 @@ func (b *BinaryBuffer) Undo() (int, int, bool) {
 			copy(b.data[cmd.Offset:cmd.Offset+len(cmd.OldData)], cmd.OldData)
 		}
 		off, length = cmd.Offset, len(cmd.OldData)
+	case EditOverwriteExtend:
+		overlap := len(cmd.OldData)
+		extLen := len(cmd.NewData) - overlap
+		if extLen > 0 {
+			if b.pt != nil {
+				b.pt.Delete(cmd.Offset+overlap, extLen)
+			} else {
+				b.data = b.data[:cmd.Offset+overlap]
+			}
+		}
+		if overlap > 0 {
+			if b.pt != nil {
+				b.pt.Overwrite(cmd.Offset, cmd.OldData)
+			} else {
+				copy(b.data[cmd.Offset:cmd.Offset+overlap], cmd.OldData)
+			}
+		}
+		curBms := cloneBookmarks(b.Bookmarks)
+		b.Bookmarks = cloneBookmarks(cmd.prevBookmarks)
+		cmd.prevBookmarks = curBms
+		off, length = cmd.Offset, max(1, overlap)
 	case EditBatchOverwrite:
 		for i := len(cmd.BatchOps) - 1; i >= 0; i-- {
 			sub := cmd.BatchOps[i]
@@ -1065,9 +1306,20 @@ func (b *BinaryBuffer) Undo() (int, int, bool) {
 		off, length = cmd.Offset, len(cmd.OldData)
 	}
 
-	b.dirtySpans = cloneDirtySpans(cmd.prevSpans)
+	prevSpans := cloneDirtySpans(cmd.prevSpans)
 	cmd.prevSpans = curModified
 	b.redoStack = append(b.redoStack, cmd)
+	if b.savedUndoDepth >= 0 && len(b.undoStack) == b.savedUndoDepth {
+		b.dirtySpans = nil
+	} else if b.savedUndoDepth >= 0 && len(b.undoStack) < b.savedUndoDepth {
+		diff := b.savedUndoDepth - len(b.undoStack)
+		if diff > len(b.redoStack) {
+			diff = len(b.redoStack)
+		}
+		b.dirtySpans = dirtySpansFromCommands(b.redoStack[len(b.redoStack)-diff:], b.lenLocked())
+	} else {
+		b.dirtySpans = prevSpans
+	}
 	b.unsaved = len(b.undoStack) != b.savedUndoDepth
 	b.Revision++
 	return off, length, true
@@ -1077,11 +1329,12 @@ func (b *BinaryBuffer) Undo() (int, int, bool) {
 func (b *BinaryBuffer) Redo() (int, int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.redoStack) == 0 {
+	if b.closed || b.ReadOnly || len(b.redoStack) == 0 {
 		return 0, 0, false
 	}
 	idx := len(b.redoStack) - 1
 	cmd := b.redoStack[idx]
+	b.redoStack[idx] = EditCommand{}
 	b.redoStack = b.redoStack[:idx]
 	curModified := cloneDirtySpans(b.dirtySpans)
 
@@ -1093,6 +1346,28 @@ func (b *BinaryBuffer) Redo() (int, int, bool) {
 		} else {
 			copy(b.data[cmd.Offset:cmd.Offset+len(cmd.NewData)], cmd.NewData)
 		}
+		off, length = cmd.Offset, len(cmd.NewData)
+	case EditOverwriteExtend:
+		overlap := len(cmd.OldData)
+		ext := cmd.NewData[overlap:]
+		if b.pt != nil {
+			if overlap > 0 {
+				b.pt.Overwrite(cmd.Offset, cmd.NewData[:overlap])
+			}
+			if len(ext) > 0 {
+				b.pt.Insert(cmd.Offset+overlap, ext)
+			}
+		} else {
+			if overlap > 0 {
+				copy(b.data[cmd.Offset:cmd.Offset+overlap], cmd.NewData[:overlap])
+			}
+			if len(ext) > 0 {
+				b.data = append(b.data, ext...)
+			}
+		}
+		curBms := cloneBookmarks(b.Bookmarks)
+		b.Bookmarks = cloneBookmarks(cmd.prevBookmarks)
+		cmd.prevBookmarks = curBms
 		off, length = cmd.Offset, len(cmd.NewData)
 	case EditBatchOverwrite:
 		for _, sub := range cmd.BatchOps {
@@ -1129,9 +1404,20 @@ func (b *BinaryBuffer) Redo() (int, int, bool) {
 		off, length = cmd.Offset, 1
 	}
 
-	b.dirtySpans = cloneDirtySpans(cmd.prevSpans)
+	prevSpans := cloneDirtySpans(cmd.prevSpans)
 	cmd.prevSpans = curModified
 	b.undoStack = append(b.undoStack, cmd)
+	if b.savedUndoDepth >= 0 && len(b.undoStack) == b.savedUndoDepth {
+		b.dirtySpans = nil
+	} else if b.savedUndoDepth >= 0 && len(b.undoStack) < b.savedUndoDepth {
+		diff := b.savedUndoDepth - len(b.undoStack)
+		if diff > len(b.redoStack) {
+			diff = len(b.redoStack)
+		}
+		b.dirtySpans = dirtySpansFromCommands(b.redoStack[len(b.redoStack)-diff:], b.lenLocked())
+	} else {
+		b.dirtySpans = prevSpans
+	}
 	b.unsaved = len(b.undoStack) != b.savedUndoDepth
 	b.Revision++
 	return off, length, true
@@ -1187,6 +1473,21 @@ func createSafeBackup(srcPath, bakPath string) error {
 	return nil
 }
 
+func isSameFilePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if stA, errA := os.Stat(a); errA == nil {
+		if stB, errB := os.Stat(b); errB == nil {
+			return os.SameFile(stA, stB)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
 // Save writes the buffer contents safely to targetPath (or existing FilePath).
 // Both small buffers and Piece Table buffers write completely to a synced temporary file first,
 // create a verified .bak backup if BackupOnSave is enabled, and atomically replace targetPath
@@ -1194,6 +1495,10 @@ func createSafeBackup(srcPath, bakPath string) error {
 func (b *BinaryBuffer) Save(targetPath string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if b.closed {
+		return "", errors.New("이미 닫힌 버퍼는 저장할 수 없습니다")
+	}
 
 	path := targetPath
 	if path == "" {
@@ -1240,7 +1545,7 @@ func (b *BinaryBuffer) Save(targetPath string) (string, error) {
 	// 3. If overwriting the currently mmap'd file on Windows, release the mapping handle first.
 	// Because tmpPath is already fully flushed & synced on disk, the original remains intact if Rename fails.
 	detachedMmap := false
-	if b.IsMapped && b.mmap != nil && filepath.Clean(path) == filepath.Clean(b.FilePath) {
+	if b.IsMapped && b.mmap != nil && isSameFilePath(path, b.FilePath) {
 		b.mmap.Close()
 		b.mmap = nil
 		b.IsMapped = false
@@ -1249,25 +1554,42 @@ func (b *BinaryBuffer) Save(targetPath string) (string, error) {
 
 	// 4. Atomically replace targetPath with tmpPath (never pre-delete targetPath).
 	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		if detachedMmap {
+		if detachedMmap && b.pt != nil {
+			needOrigLen := b.pt.maxOrigEnd()
 			restored := false
-			if st, serr := os.Stat(b.FilePath); serr == nil && st.Size() >= mmapThresholdBytes {
-				if mapped, backing, merr := openMmapReadOnly(b.FilePath, st.Size()); merr == nil && backing != nil {
-					b.mmap = backing
-					b.IsMapped = true
-					if b.pt != nil {
+			if st, serr := os.Stat(b.FilePath); serr == nil && !st.IsDir() && st.Size() >= int64(needOrigLen) {
+				if st.Size() >= mmapThresholdBytes {
+					if mapped, backing, merr := openMmapReadOnly(b.FilePath); merr == nil && backing != nil && len(mapped) >= needOrigLen {
+						b.mmap = backing
+						b.IsMapped = true
 						b.pt.orig = mapped
+						restored = true
+					} else if backing != nil {
+						backing.Close()
 					}
-					restored = true
+				}
+				if !restored && st.Size() <= maxInMemoryFallbackBytes {
+					if raw, rerr := os.ReadFile(b.FilePath); rerr == nil && len(raw) >= needOrigLen {
+						b.pt.orig = raw
+						restored = true
+					}
 				}
 			}
-			if !restored && b.pt != nil {
-				if raw, rerr := os.ReadFile(b.FilePath); rerr == nil {
-					b.pt.orig = raw
+			// Never leave b.pt.orig pointing at an unmapped virtual address (would SIGSEGV on next read).
+			if !restored {
+				if stTmp, serr := os.Stat(tmpPath); serr == nil && stTmp.Size() <= maxInMemoryFallbackBytes {
+					if raw, rerr := os.ReadFile(tmpPath); rerr == nil {
+						b.pt = newPieceTable(raw)
+						restored = true
+					}
 				}
+			}
+			if !restored {
+				b.pt = newPieceTable(nil)
+				b.closed = true
 			}
 		}
+		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("원본 파일 교체 실패: %w", err)
 	}
 
@@ -1278,10 +1600,16 @@ func (b *BinaryBuffer) Save(targetPath string) (string, error) {
 		b.mmap = nil
 		b.IsMapped = false
 	}
+	b.FilePath = path
+	b.savedUndoDepth = len(b.undoStack)
+	b.unsaved = false
+	b.dirtySpans = nil
+	b.Revision++
+
 	if b.pt != nil {
 		rebound := false
-		if st, serr := os.Stat(path); serr == nil && st.Size() >= mmapThresholdBytes {
-			if mapped, backing, merr := openMmapReadOnly(path, st.Size()); merr == nil && backing != nil {
+		if st, serr := os.Stat(path); serr == nil && !st.IsDir() && st.Size() >= mmapThresholdBytes {
+			if mapped, backing, merr := openMmapReadOnly(path); merr == nil && backing != nil {
 				b.mmap = backing
 				b.IsMapped = true
 				b.pt = newPieceTable(mapped)
@@ -1289,18 +1617,21 @@ func (b *BinaryBuffer) Save(targetPath string) (string, error) {
 			}
 		}
 		if !rebound {
+			st, serr := os.Stat(path)
+			if serr == nil && st.Size() > maxInMemoryFallbackBytes {
+				b.pt = newPieceTable(nil)
+				b.closed = true
+				return path, fmt.Errorf("저장 완료 후 대용량 파일(%d MB) 재매핑 실패", st.Size()/(1024*1024))
+			}
 			raw, rerr := os.ReadFile(path)
 			if rerr != nil {
+				b.pt = newPieceTable(nil)
+				b.closed = true
 				return path, fmt.Errorf("저장 후 파일 재로드 실패: %w", rerr)
 			}
 			b.pt = newPieceTable(raw)
 		}
 	}
 
-	b.FilePath = path
-	b.savedUndoDepth = len(b.undoStack)
-	b.unsaved = false
-	b.dirtySpans = nil
-	b.Revision++
 	return path, nil
 }

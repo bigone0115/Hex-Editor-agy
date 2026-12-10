@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,15 +35,24 @@ type PatternToken struct {
 
 // ParseHexPattern parses a hex query string supporting "??" or "?" wildcards.
 func ParseHexPattern(patternStr string) ([]PatternToken, error) {
-	cleaned := strings.TrimSpace(patternStr)
-	cleaned = strings.ReplaceAll(cleaned, ",", " ")
-	cleaned = strings.ReplaceAll(cleaned, "0x", "")
-	cleaned = strings.ReplaceAll(cleaned, "0X", "")
-	if cleaned == "" {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(patternStr), ",", " ")
+	rawParts := strings.Fields(cleaned)
+	if len(rawParts) == 0 {
 		return nil, errors.New("검색할 Hex 패턴을 입력하세요")
 	}
 
-	parts := strings.Fields(cleaned)
+	parts := make([]string, 0, len(rawParts))
+	for _, tok := range rawParts {
+		orig := tok
+		if strings.HasPrefix(tok, "0x") || strings.HasPrefix(tok, "0X") {
+			tok = tok[2:]
+			if tok == "" {
+				return nil, fmt.Errorf("잘못된 바이트 토큰 '%s' (2자리 16진수 또는 '??' 사용)", orig)
+			}
+		}
+		parts = append(parts, tok)
+	}
+
 	if len(parts) == 1 && len(parts[0]) > 2 {
 		raw := parts[0]
 		if len(raw)%2 != 0 {
@@ -68,6 +78,9 @@ func ParseHexPattern(patternStr string) ([]PatternToken, error) {
 			}
 			tokens = append(tokens, PatternToken{Value: byte(v)})
 		}
+	}
+	if len(tokens) == 0 {
+		return nil, errors.New("검색할 Hex 패턴을 입력하세요")
 	}
 	return tokens, nil
 }
@@ -202,6 +215,94 @@ func SearchText(data []byte, query string, caseSensitive bool, maxResults int) [
 	return matches
 }
 
+// SearchRegex scans an in-memory byte slice for a regular expression pattern.
+func SearchRegex(data []byte, pattern string, caseSensitive bool, maxResults int) ([]Match, error) {
+	return SearchRegexReader(bytes.NewReader(data), len(data), pattern, caseSensitive, maxResults)
+}
+
+// SearchRegexReader streams r (of total length total) in 1 MiB sliding windows with 8 KiB overlap
+// to find regular expression matches without materializing large buffers in memory.
+func SearchRegexReader(r io.ReaderAt, total int, pattern string, caseSensitive bool, maxResults int) ([]Match, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return nil, errors.New("검색할 정규식 패턴을 입력하세요")
+	}
+	expr := pattern
+	if !caseSensitive {
+		expr = "(?i)" + expr
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, fmt.Errorf("정규식 컴파일 오류: %w", err)
+	}
+	if r == nil || total <= 0 {
+		return nil, nil
+	}
+	if maxResults <= 0 {
+		maxResults = 500
+	}
+
+	const (
+		chunkSize = 1024 * 1024
+		overlap   = 8192
+	)
+	allocLen := chunkSize + overlap
+	if total < allocLen {
+		allocLen = total
+	}
+	buf := make([]byte, allocLen)
+	var matches []Match
+	coveredEnd := 0
+
+	for base := 0; base < total && len(matches) < maxResults; base += chunkSize {
+		toRead := chunkSize + overlap
+		if base+toRead > total {
+			toRead = total - base
+		}
+		n, rerr := r.ReadAt(buf[:toRead], int64(base))
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return matches, fmt.Errorf("정규식 스트리밍 읽기 실패 (0x%X): %w", base, rerr)
+		}
+		if n <= 0 {
+			break
+		}
+		isLast := base+n >= total
+		window := buf[:n]
+
+		startPos := 0
+		if coveredEnd > base {
+			startPos = coveredEnd - base
+			if startPos >= n {
+				continue
+			}
+		}
+
+		for pos := startPos; pos < n && len(matches) < maxResults; {
+			loc := re.FindIndex(window[pos:])
+			if loc == nil {
+				break
+			}
+			mStart := pos + loc[0]
+			mEnd := pos + loc[1]
+			if mEnd == mStart {
+				// Guard against zero-length matches causing infinite loops
+				pos = mEnd + 1
+				continue
+			}
+			if !isLast && mStart >= chunkSize {
+				break
+			}
+			m := buildMatch(window, mStart, mEnd-mStart)
+			m.Offset = base + mStart
+			matches = append(matches, m)
+			if base+mEnd > coveredEnd {
+				coveredEnd = base + mEnd
+			}
+			pos = mEnd
+		}
+	}
+	return matches, nil
+}
+
 func buildMatch(data []byte, offset, length int) Match {
 	end := offset + length
 	if end > offset+16 {
@@ -254,10 +355,9 @@ func ExtractStrings(data []byte, minLength int, maxCount int) []ExtractedString 
 }
 
 func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLength int, maxCount int, prevTail []byte) []ExtractedString {
-	results := make([]ExtractedString, 0, 64)
 	total := len(data)
 	if total == 0 || maxCount <= 0 {
-		return results
+		return nil
 	}
 
 	byteBefore := func(localIdx int) (byte, bool) {
@@ -271,7 +371,9 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 		return 0, false
 	}
 
-	// 1. ASCII strings
+	// Collect ASCII, UTF-16LE, and UTF-16BE independently (each capped at maxCount)
+	// so dense ASCII regions never starve UTF-16 strings at earlier or interleaved offsets.
+	asciiRes := make([]ExtractedString, 0, 32)
 	start := -1
 	for i, b := range data {
 		if isPrintableStringByte(b) {
@@ -281,23 +383,24 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 		} else {
 			if start != -1 && start < acceptBefore && (i-start) >= minLength {
 				if pb, ok := byteBefore(start); !ok || !isPrintableStringByte(pb) {
-					results = append(results, ExtractedString{
+					asciiRes = append(asciiRes, ExtractedString{
 						Offset:   baseOffset + start,
 						Length:   i - start,
 						Encoding: "ASCII",
 						Text:     string(data[start:i]),
 					})
-					if len(results) >= maxCount {
-						return results
+					if len(asciiRes) >= maxCount {
+						start = -1
+						break
 					}
 				}
 			}
 			start = -1
 		}
 	}
-	if start != -1 && start < acceptBefore && (total-start) >= minLength && len(results) < maxCount {
+	if start != -1 && start < acceptBefore && (total-start) >= minLength && len(asciiRes) < maxCount {
 		if pb, ok := byteBefore(start); !ok || !isPrintableStringByte(pb) {
-			results = append(results, ExtractedString{
+			asciiRes = append(asciiRes, ExtractedString{
 				Offset:   baseOffset + start,
 				Length:   total - start,
 				Encoding: "ASCII",
@@ -307,8 +410,9 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 	}
 
 	// 2. UTF-16LE strings
+	utf16LERes := make([]ExtractedString, 0, 16)
 	i := 0
-	for i < total-1 && len(results) < maxCount {
+	for i < total-1 && len(utf16LERes) < maxCount {
 		if data[i] >= 32 && data[i] <= 126 && data[i+1] == 0 {
 			uStart := i
 			var sb strings.Builder
@@ -327,7 +431,7 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 				if ok1 && p1 == 0 && i < total && data[i] >= 32 && data[i] <= 126 {
 					continue
 				}
-				results = append(results, ExtractedString{
+				utf16LERes = append(utf16LERes, ExtractedString{
 					Offset:   baseOffset + uStart,
 					Length:   sb.Len() * 2,
 					Encoding: "UTF-16LE",
@@ -340,8 +444,9 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 	}
 
 	// 3. UTF-16BE strings
+	utf16BERes := make([]ExtractedString, 0, 16)
 	i = 0
-	for i < total-1 && len(results) < maxCount {
+	for i < total-1 && len(utf16BERes) < maxCount {
 		if data[i] == 0 && data[i+1] >= 32 && data[i+1] <= 126 {
 			uStart := i
 			var sb strings.Builder
@@ -360,7 +465,7 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 				if ok1 && ok2 && p2 == 0 && p1 >= 32 && p1 <= 126 {
 					continue
 				}
-				results = append(results, ExtractedString{
+				utf16BERes = append(utf16BERes, ExtractedString{
 					Offset:   baseOffset + uStart,
 					Length:   sb.Len() * 2,
 					Encoding: "UTF-16BE",
@@ -372,6 +477,22 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 		}
 	}
 
+	results := make([]ExtractedString, 0, len(asciiRes)+len(utf16LERes)+len(utf16BERes))
+	results = append(results, asciiRes...)
+	results = append(results, utf16LERes...)
+	results = append(results, utf16BERes...)
+
+	results = sortAndDedupStrings(results)
+	if len(results) > maxCount {
+		results = results[:maxCount]
+	}
+	return results
+}
+
+func sortAndDedupStrings(results []ExtractedString) []ExtractedString {
+	if len(results) <= 1 {
+		return results
+	}
 	sort.Slice(results, func(a, b int) bool {
 		if results[a].Offset != results[b].Offset {
 			return results[a].Offset < results[b].Offset
@@ -379,33 +500,124 @@ func extractStringsWindow(data []byte, baseOffset int, acceptBefore int, minLeng
 		return results[a].Encoding < results[b].Encoding
 	})
 
-	// Remove odd-offset UTF-16LE/BE ±1 byte-shifted shadow duplicates when surrounded by 0x00 padding
-	if len(results) > 1 {
-		filtered := make([]ExtractedString, 0, len(results))
-		for idx, cur := range results {
-			if (cur.Encoding == "UTF-16LE" || cur.Encoding == "UTF-16BE") && cur.Offset%2 != 0 {
-				shadow := false
-				if idx > 0 {
-					prev := results[idx-1]
-					if prev.Offset == cur.Offset-1 && prev.Length == cur.Length && prev.Text == cur.Text && prev.Encoding != cur.Encoding {
-						shadow = true
-					}
-				}
-				if !shadow && idx+1 < len(results) {
-					next := results[idx+1]
-					if next.Offset == cur.Offset+1 && next.Length == cur.Length && next.Text == cur.Text && next.Encoding != cur.Encoding {
-						shadow = true
-					}
-				}
-				if shadow {
-					continue
+	// Remove exact duplicates and odd-offset UTF-16LE/BE ±1 byte-shifted shadow duplicates
+	// when surrounded by 0x00 padding (including across streaming chunk boundaries).
+	filtered := make([]ExtractedString, 0, len(results))
+	for idx, cur := range results {
+		if idx > 0 {
+			prev := results[idx-1]
+			if prev.Offset == cur.Offset && prev.Encoding == cur.Encoding && prev.Length == cur.Length {
+				continue
+			}
+		}
+		if (cur.Encoding == "UTF-16LE" || cur.Encoding == "UTF-16BE") && cur.Offset%2 != 0 {
+			shadow := false
+			for j := idx - 1; j >= 0 && cur.Offset-results[j].Offset <= 1; j-- {
+				other := results[j]
+				if other.Offset == cur.Offset-1 && other.Length == cur.Length && other.Text == cur.Text && other.Encoding != cur.Encoding {
+					shadow = true
+					break
 				}
 			}
-			filtered = append(filtered, cur)
+			if !shadow {
+				for j := idx + 1; j < len(results) && results[j].Offset-cur.Offset <= 1; j++ {
+					other := results[j]
+					if other.Offset == cur.Offset+1 && other.Length == cur.Length && other.Text == cur.Text && other.Encoding != cur.Encoding {
+						shadow = true
+						break
+					}
+				}
+			}
+			if shadow {
+				continue
+			}
 		}
-		results = filtered
+		filtered = append(filtered, cur)
 	}
-	return results
+	return filtered
+}
+
+func extendTruncatedString(r io.ReaderAt, limit int, s ExtractedString) ExtractedString {
+	const maxExtendedBytes = 64 * 1024
+	if s.Length >= maxExtendedBytes {
+		return s
+	}
+	cur := s.Offset + s.Length
+	if cur >= limit {
+		return s
+	}
+	var sb strings.Builder
+	sb.WriteString(s.Text)
+	var chunk [4096]byte
+	for cur < limit && s.Length < maxExtendedBytes {
+		remLimit := limit - cur
+		remCap := maxExtendedBytes - s.Length
+		want := len(chunk)
+		if remLimit < want {
+			want = remLimit
+		}
+		if remCap < want {
+			want = remCap
+		}
+		if s.Encoding != "ASCII" {
+			want &^= 1
+		}
+		if want <= 0 {
+			break
+		}
+		n, rerr := r.ReadAt(chunk[:want], int64(cur))
+		if n <= 0 {
+			break
+		}
+		done := false
+		switch s.Encoding {
+		case "ASCII":
+			for j := 0; j < n; j++ {
+				if !isPrintableStringByte(chunk[j]) {
+					done = true
+					break
+				}
+				sb.WriteByte(chunk[j])
+				s.Length++
+				cur++
+			}
+		case "UTF-16LE":
+			pairs := n &^ 1
+			for j := 0; j < pairs; j += 2 {
+				if !(chunk[j] >= 32 && chunk[j] <= 126 && chunk[j+1] == 0) {
+					done = true
+					break
+				}
+				sb.WriteByte(chunk[j])
+				s.Length += 2
+				cur += 2
+			}
+			if pairs == 0 {
+				done = true
+			}
+		case "UTF-16BE":
+			pairs := n &^ 1
+			for j := 0; j < pairs; j += 2 {
+				if !(chunk[j] == 0 && chunk[j+1] >= 32 && chunk[j+1] <= 126) {
+					done = true
+					break
+				}
+				sb.WriteByte(chunk[j+1])
+				s.Length += 2
+				cur += 2
+			}
+			if pairs == 0 {
+				done = true
+			}
+		default:
+			done = true
+		}
+		if done || (rerr != nil && !errors.Is(rerr, io.EOF)) || n < want {
+			break
+		}
+	}
+	s.Text = sb.String()
+	return s
 }
 
 // SearchHexPatternReader scans r in 256 KB sliding windows without copying the entire file into RAM.
@@ -452,6 +664,9 @@ func SearchHexPatternReader(r io.ReaderAt, total int, patternStr string, maxResu
 					break
 				}
 			}
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return matches, rerr
 		}
 	}
 	return matches, nil
@@ -534,7 +749,7 @@ func ExtractStringsReader(r io.ReaderAt, total int, minLength int, maxCount int)
 		if base+readLen > limit {
 			readLen = limit - base
 		}
-		n, _ := r.ReadAt(buf[:readLen], int64(base))
+		n, rerr := r.ReadAt(buf[:readLen], int64(base))
 		if n <= 0 {
 			break
 		}
@@ -554,11 +769,25 @@ func ExtractStringsReader(r io.ReaderAt, total int, minLength int, maxCount int)
 			acceptBefore = n
 			reachedEnd = true
 		}
-		sub := extractStringsWindow(buf[:n], base, acceptBefore, minLength, maxCount-len(results), tailSlice)
+		// Allow +1 slack during chunk scan so boundary shadow dedup doesn't underfill maxCount.
+		want := maxCount - len(results) + 1
+		sub := extractStringsWindow(buf[:n], base, acceptBefore, minLength, want, tailSlice)
+		if !reachedEnd {
+			winEnd := base + n
+			for k := range sub {
+				if sub[k].Offset+sub[k].Length >= winEnd {
+					sub[k] = extendTruncatedString(r, limit, sub[k])
+				}
+			}
+		}
 		results = append(results, sub...)
-		if reachedEnd {
+		if reachedEnd || (rerr != nil && !errors.Is(rerr, io.EOF)) {
 			break
 		}
+	}
+	results = sortAndDedupStrings(results)
+	if len(results) > maxCount {
+		results = results[:maxCount]
 	}
 	return results
 }

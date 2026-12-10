@@ -85,4 +85,20 @@ func TestVerifyAndPatchProcessMemoryConflictDetection(t *testing.T) {
 	if target[0] != 0x11 || target[1] != 0xAA || target[2] != 0x33 || target[3] != 0x44 {
 		t.Fatalf("unexpected target bytes after patch: % X", target)
 	}
+
+	// 3. Empty NewData spans must return an error instead of (0, nil)
+	if _, err := VerifyAndPatchProcessMemory(pid, baseAddr, []MemoryPatchSpan{{Offset: 0}}); err == nil {
+		t.Fatalf("expected error when all patch spans have empty NewData")
+	}
+
+	// 4. Nil OrigData sentinel (length mismatch) must be rejected cleanly
+	if _, err := VerifyAndPatchProcessMemory(pid, baseAddr, []MemoryPatchSpan{{Offset: 0, OrigData: nil, NewData: []byte{0xFF}}}); err == nil {
+		t.Fatalf("expected error on nil OrigData length mismatch")
+	}
+}
+
+func TestCaptureWindowPNGInvalidHandleReturnsError(t *testing.T) {
+	if err := CaptureWindowPNG(0, ""); err == nil {
+		t.Fatalf("expected error from CaptureWindowPNG with invalid handle/path")
+	}
 }

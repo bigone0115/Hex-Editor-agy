@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func buildSyntheticSuspiciousPE() []byte {
@@ -201,4 +203,246 @@ func main() { fmt.Println("AGY-HEX harmless test PE") }
 	if !rep.IsPE || !rep.Is64 || len(rep.Sections) == 0 || rep.TotalImports == 0 {
 		t.Fatalf("expected valid 64-bit Go PE with sections & imports, got sections=%d imports=%d", len(rep.Sections), rep.TotalImports)
 	}
+}
+
+type sparseOverlayReader struct {
+	base    []byte
+	tailOff int64
+	tail    []byte
+	totalSz int64
+}
+
+func (s *sparseOverlayReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= s.totalSz {
+		return 0, io.EOF
+	}
+	avail := s.totalSz - off
+	n := len(p)
+	if int64(n) > avail {
+		n = int(avail)
+	}
+	clear(p[:n])
+	// Copy base header region if overlapping
+	if off < int64(len(s.base)) {
+		copy(p[:n], s.base[off:])
+	}
+	// Copy tail region if overlapping
+	end := off + int64(n)
+	if end > s.tailOff && off < s.tailOff+int64(len(s.tail)) {
+		dstStart := int64(0)
+		srcStart := off - s.tailOff
+		if srcStart < 0 {
+			dstStart = -srcStart
+			srcStart = 0
+		}
+		copy(p[dstStart:n], s.tail[srcStart:])
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestPhase6PEAnalysisFixes(t *testing.T) {
+	// 1. UTF-16LE string search in findStr matches Windows Unicode PE persistence string
+	t.Run("UTF16LEStringCondition", func(t *testing.T) {
+		pe := buildSyntheticSuspiciousPE()
+		// Erase ASCII CurrentVersion\Run at 0x700 and write UTF-16LE instead
+		clear(pe[0x700:0x780])
+		u16 := utf16.Encode([]rune(`Software\Microsoft\Windows\CurrentVersion\Run`))
+		for i, cp := range u16 {
+			binary.LittleEndian.PutUint16(pe[0x700+i*2:0x700+i*2+2], cp)
+		}
+		rep, err := Analyze(bytes.NewReader(pe), int64(len(pe)), DefaultRules())
+		if err != nil {
+			t.Fatalf("Analyze failed: %v", err)
+		}
+		foundRun := false
+		for _, f := range rep.Findings {
+			if f.RuleID == "persistence_registry_run" {
+				for _, ev := range f.Evidences {
+					if ev.Kind == "STRING" && ev.Length == len(`CurrentVersion\Run`)*2 {
+						foundRun = true
+					}
+				}
+			}
+		}
+		if !foundRun {
+			t.Fatalf("expected persistence_registry_run to match UTF-16LE string, got findings=%+v", rep.Findings)
+		}
+	})
+
+	// 2. Fair section entropy budget distribution (6 sections where first 5 > 16 MiB must NOT starve 6th)
+	//    + truncated section with readLen < 512 must NOT trigger false ENTROPY alert
+	t.Run("FairEntropyBudgetAndReadLenGuard", func(t *testing.T) {
+		hdr := make([]byte, 0x1000)
+		hdr[0], hdr[1] = 'M', 'Z'
+		const lfanew = 0x80
+		binary.LittleEndian.PutUint32(hdr[60:64], lfanew)
+		copy(hdr[lfanew:], []byte{'P', 'E', 0, 0})
+		binary.LittleEndian.PutUint16(hdr[lfanew+4:lfanew+6], 0x8664)
+		binary.LittleEndian.PutUint16(hdr[lfanew+6:lfanew+8], 6) // 6 sections
+		binary.LittleEndian.PutUint16(hdr[lfanew+20:lfanew+22], 0xF0)
+		opt := lfanew + 24
+		binary.LittleEndian.PutUint16(hdr[opt:opt+2], 0x20B)
+		binary.LittleEndian.PutUint32(hdr[opt+108:opt+112], 16)
+
+		secBase := opt + 0xF0
+		// 5 large 4 MiB sections at offsets 0x1000..0x1401000 (20 MiB > 16 MiB total budget)
+		for i := 0; i < 5; i++ {
+			so := secBase + i*40
+			copy(hdr[so:so+8], []byte{'.', 's', 'e', 'c', byte('0' + i), 0, 0, 0})
+			rawOff := uint32(0x1000 + i*0x400000)
+			binary.LittleEndian.PutUint32(hdr[so+8:so+12], 0x400000)
+			binary.LittleEndian.PutUint32(hdr[so+12:so+16], rawOff)
+			binary.LittleEndian.PutUint32(hdr[so+16:so+20], 0x400000)
+			binary.LittleEndian.PutUint32(hdr[so+20:so+24], rawOff)
+			binary.LittleEndian.PutUint32(hdr[so+36:so+40], 0x40000040)
+		}
+		// 6th section: high-entropy 4 KiB at 0x1401000
+		tailOff := int64(0x1000 + 5*0x400000)
+		so5 := secBase + 5*40
+		copy(hdr[so5:so5+8], []byte(".packed\x00"))
+		binary.LittleEndian.PutUint32(hdr[so5+8:so5+12], 0x1000)
+		binary.LittleEndian.PutUint32(hdr[so5+12:so5+16], uint32(tailOff))
+		binary.LittleEndian.PutUint32(hdr[so5+16:so5+20], 0x1000)
+		binary.LittleEndian.PutUint32(hdr[so5+20:so5+24], uint32(tailOff))
+		binary.LittleEndian.PutUint32(hdr[so5+36:so5+40], 0x60000020)
+
+		hiEnt := make([]byte, 0x1000)
+		var seed uint32 = 0x13579BDF
+		for i := range hiEnt {
+			seed = 1664525*seed + 1013904223
+			hiEnt[i] = byte(seed >> 16)
+		}
+		sr := &sparseOverlayReader{base: hdr, tailOff: tailOff, tail: hiEnt, totalSz: tailOff + int64(len(hiEnt))}
+		rep, err := Analyze(sr, sr.totalSz, DefaultRules())
+		if err != nil {
+			t.Fatalf("Analyze large multi-section PE failed: %v", err)
+		}
+		if len(rep.Sections) != 6 || rep.Sections[5].Entropy <= 7.2 {
+			t.Fatalf("expected 6th section .packed to receive fair entropy budget (>7.2), got %+v", rep.Sections)
+		}
+		gotEntAlert := false
+		for _, h := range rep.Heuristics {
+			if h.Kind == "ENTROPY" {
+				gotEntAlert = true
+			}
+		}
+		if !gotEntAlert {
+			t.Fatalf("expected ENTROPY alert for 6th section .packed")
+		}
+
+		// Truncated section claiming RawSize=4096 with only 256 bytes before EOF -> must NOT alert ENTROPY
+		truncPE := make([]byte, 0x300)
+		copy(truncPE, hdr[:0x200])
+		binary.LittleEndian.PutUint16(truncPE[lfanew+6:lfanew+8], 1)
+		so0 := opt + 0xF0
+		copy(truncPE[so0:so0+8], []byte(".trunc\x00\x00"))
+		binary.LittleEndian.PutUint32(truncPE[so0+16:so0+20], 4096) // claims 4096 B
+		binary.LittleEndian.PutUint32(truncPE[so0+20:so0+24], 0x200)
+		for i := 0; i < 256; i++ {
+			truncPE[0x200+i] = byte(i) // entropy=8.0, but readLen=256 < 512!
+		}
+		truncRep, err := Analyze(bytes.NewReader(truncPE), int64(len(truncPE)), DefaultRules())
+		if err != nil {
+			t.Fatalf("Analyze truncated PE failed: %v", err)
+		}
+		for _, h := range truncRep.Heuristics {
+			if h.Kind == "ENTROPY" {
+				t.Fatalf("expected truncated section (readLen=256 < 512) not to trigger ENTROPY alert: %+v", h)
+			}
+		}
+	})
+
+	// 3. UPX .UPX0/.UPX1 section names + trailing UPX! signature at file tail
+	t.Run("UPXDotSectionAndTrailingSignature", func(t *testing.T) {
+		pe := buildSyntheticSuspiciousPE()
+		// Rename UPX1 -> .UPX1
+		sec1Off := 0xC0 + 24 + 0xF0 + 40
+		copy(pe[sec1Off:sec1Off+8], []byte(".UPX1\x00\x00\x00"))
+		rep, err := Analyze(bytes.NewReader(pe), int64(len(pe)), DefaultRules())
+		if err != nil {
+			t.Fatalf("Analyze .UPX1 failed: %v", err)
+		}
+		foundPacker := false
+		for _, h := range rep.Heuristics {
+			if h.Kind == "PACKER" {
+				foundPacker = true
+			}
+		}
+		if !foundPacker {
+			t.Fatalf("expected .UPX1 section name to trigger PACKER alert")
+		}
+
+		// Rename .UPX1 -> .code, extend file to 24 KiB, and place "UPX!" at file tail (past 8 KiB)
+		big := make([]byte, 24*1024)
+		copy(big, pe)
+		copy(big[sec1Off:sec1Off+8], []byte(".code\x00\x00\x00"))
+		tailUpxOff := int64(len(big) - 64)
+		copy(big[tailUpxOff:], []byte("UPX!"))
+		tailRep, err := Analyze(bytes.NewReader(big), int64(len(big)), DefaultRules())
+		if err != nil {
+			t.Fatalf("Analyze tail UPX! failed: %v", err)
+		}
+		foundTail := false
+		for _, h := range tailRep.Heuristics {
+			if h.Kind == "PACKER" && h.Offset == tailUpxOff {
+				foundTail = true
+			}
+		}
+		if !foundTail {
+			t.Fatalf("expected trailing UPX! at 0x%X to trigger PACKER alert, got %+v", tailUpxOff, tailRep.Heuristics)
+		}
+	})
+
+	// 4. Reject bare "*" and whitespace patterns in ParseRulesJSON & matchImportedAPI
+	t.Run("RejectBareWildcardAndBlankPatterns", func(t *testing.T) {
+		badRules := []string{
+			`{"version":"1","rules":[{"id":"r1","apis":{"any":["*"]}}]}`,
+			`{"version":"1","rules":[{"id":"r2","apis":{"all":["   "]}}]}`,
+			`{"version":"1","rules":[{"id":"r3","strings":{"any":["  \t "]}}]}`,
+		}
+		for _, raw := range badRules {
+			if _, err := ParseRulesJSON([]byte(raw)); err == nil {
+				t.Fatalf("expected ParseRulesJSON to reject invalid pattern: %s", raw)
+			}
+		}
+		pe := buildSyntheticSuspiciousPE()
+		rep, err := Analyze(bytes.NewReader(pe), int64(len(pe)), []CapabilityRule{
+			{ID: "wildcard_test", APIs: APIMatchCondition{Any: []string{"*"}}},
+		})
+		if err != nil {
+			t.Fatalf("Analyze failed: %v", err)
+		}
+		if len(rep.Findings) != 0 {
+			t.Fatalf("expected bare '*' API pattern not to match anything, got %+v", rep.Findings)
+		}
+	})
+
+	// 5. .NET CLR executable importing only mscoree.dll!_CorExeMain must NOT trigger IMPORT_COUNT false positive
+	t.Run("DotNetMscoreeNoImportCountFalsePositive", func(t *testing.T) {
+		pe := buildSyntheticSuspiciousPE()
+		// Keep only 1 Import Descriptor pointing to mscoree.dll!_CorExeMain
+		clear(pe[0x400:0x600])
+		binary.LittleEndian.PutUint32(pe[0x400:0x404], 0x1060) // OriginalFirstThunk
+		binary.LittleEndian.PutUint32(pe[0x40C:0x410], 0x1100) // Name RVA -> 0x500
+		binary.LittleEndian.PutUint32(pe[0x410:0x414], 0x1060) // FirstThunk
+		copy(pe[0x500:], []byte("mscoree.dll\x00"))
+		binary.LittleEndian.PutUint64(pe[0x460:0x468], 0x1140) // Hint/Name RVA -> 0x540
+		copy(pe[0x542:], []byte("_CorExeMain\x00"))
+
+		rep, err := Analyze(bytes.NewReader(pe), int64(len(pe)), DefaultRules())
+		if err != nil {
+			t.Fatalf("Analyze .NET PE failed: %v", err)
+		}
+		if rep.TotalImports != 1 {
+			t.Fatalf("expected 1 .NET import, got %d", rep.TotalImports)
+		}
+		for _, h := range rep.Heuristics {
+			if h.Kind == "IMPORT_COUNT" {
+				t.Fatalf("expected .NET mscoree.dll!_CorExeMain stub NOT to trigger IMPORT_COUNT alert: %+v", h)
+			}
+		}
+	})
 }

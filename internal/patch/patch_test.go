@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"hex_editor_agy/internal/buffer"
 )
 
 func TestIPSRoundTripAndRLE(t *testing.T) {
@@ -178,5 +180,127 @@ func TestMalformedPatchesAndEmptyHunksCPatcher(t *testing.T) {
 	dosPatch.Write(emptyZ)
 	if _, err := ApplyBSDiff([]byte("orig"), dosPatch.Bytes()); err == nil {
 		t.Fatalf("expected error on zero-progress BSDiff stream")
+	}
+}
+
+func TestPhase4PatchSafetyFixes(t *testing.T) {
+	// 1. BSDiff alternating zero-progress blocks must still trigger cumulative limit
+	var ctrl bytes.Buffer
+	var diff bytes.Buffer
+	for i := 0; i < 6; i++ {
+		for z := 0; z < 200; z++ {
+			writeOfftin(&ctrl, 0)
+			writeOfftin(&ctrl, 0)
+			writeOfftin(&ctrl, 0)
+		}
+		writeOfftin(&ctrl, 1)
+		writeOfftin(&ctrl, 0)
+		writeOfftin(&ctrl, 0)
+		diff.WriteByte(0)
+	}
+	ctrlZ, _ := zlibCompress(ctrl.Bytes())
+	diffZ, _ := zlibCompress(diff.Bytes())
+	extraZ, _ := zlibCompress(nil)
+	var altPatch bytes.Buffer
+	altPatch.WriteString("BSDIFFZ1")
+	writeOfftin(&altPatch, int64(len(ctrlZ)))
+	writeOfftin(&altPatch, int64(len(diffZ)))
+	writeOfftin(&altPatch, 6)
+	altPatch.Write(ctrlZ)
+	altPatch.Write(diffZ)
+	altPatch.Write(extraZ)
+	if _, err := ApplyBSDiff([]byte("abcdef"), altPatch.Bytes()); err == nil {
+		t.Fatal("expected cumulative zero-progress limit error")
+	}
+
+	// 2. Corrupted BSDIFFZ1 trailing Adler-32 checksum must be detected
+	validBS, err := CreateBSDiff([]byte("HELLO_WORLD"), []byte("HELLO_PATCH"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptBS := append([]byte(nil), validBS...)
+	corruptBS[len(corruptBS)-1] ^= 0xFF // corrupt extra stream Adler-32
+	if _, err := ApplyBSDiff([]byte("HELLO_WORLD"), corruptBS); err == nil {
+		t.Fatal("expected Adler-32 integrity error on corrupted BSDIFFZ1")
+	}
+
+	// 3. IPS bad EOF trailer & zero-length RLE must fail
+	if _, err := ApplyIPS([]byte("ABCD"), []byte("PATCHEOF\x01")); err == nil {
+		t.Fatal("expected error for 1-byte trailing garbage after IPS EOF")
+	}
+	zeroRLE := []byte{'P', 'A', 'T', 'C', 'H', 0, 0, 0, 0, 0, 0, 0, 0xAA, 'E', 'O', 'F'}
+	if _, err := ApplyIPS([]byte("ABCD"), zeroRLE); err == nil {
+		t.Fatal("expected error for 0-length IPS RLE record")
+	}
+
+	// 4. GenerateCPatcher must include CRC32 verification, .bak backup, atomic temp replace, and trigraph escape
+	cSrc := GenerateCPatcher([]byte("ORIG"), []byte("MOD!"), "fw??=1.bin")
+	if !strings.Contains(cSrc, "ORIG_CRC32") || !strings.Contains(cSrc, "TARGET_CRC32") || !strings.Contains(cSrc, ".bak") || !strings.Contains(cSrc, ".agy_tmp") {
+		t.Errorf("C99 patcher missing CRC32/backup/atomic replace safeguards:\n%s", cSrc)
+	}
+	if strings.Contains(cSrc, `"fw??=1.bin"`) {
+		t.Errorf("C99 patcher failed to escape trigraph in filename")
+	}
+}
+
+func TestTrackA2StreamingPatchReaders(t *testing.T) {
+	// 1. Cross-64KiB chunk boundary changes + appended tail: IPS, BPS, BSDiff streaming round-trips
+	const baseSz = 135 * 1024
+	orig := make([]byte, baseSz)
+	for i := range orig {
+		orig[i] = byte(i * 7)
+	}
+	target := append([]byte(nil), orig...)
+	for i := 65530; i < 65560; i++ {
+		target[i] ^= 0x5A
+	}
+	target = append(target, []byte("TRAILING_APPEND_DATA")...)
+
+	ips, err := CreateIPSReader(bytes.NewReader(orig), int64(len(orig)), bytes.NewReader(target), int64(len(target)))
+	if err != nil {
+		t.Fatalf("CreateIPSReader failed: %v", err)
+	}
+	gotIPS, err := ApplyIPS(orig, ips)
+	if err != nil || !bytes.Equal(gotIPS, target) {
+		t.Fatalf("IPS streaming round-trip mismatch: err=%v eq=%v", err, bytes.Equal(gotIPS, target))
+	}
+
+	bps, err := CreateBPSReader(bytes.NewReader(orig), int64(len(orig)), bytes.NewReader(target), int64(len(target)))
+	if err != nil {
+		t.Fatalf("CreateBPSReader failed: %v", err)
+	}
+	gotBPS, err := ApplyBPS(orig, bps)
+	if err != nil || !bytes.Equal(gotBPS, target) {
+		t.Fatalf("BPS streaming round-trip mismatch: err=%v eq=%v", err, bytes.Equal(gotBPS, target))
+	}
+
+	bsd, err := CreateBSDiffReader(bytes.NewReader(orig), int64(len(orig)), bytes.NewReader(target), int64(len(target)))
+	if err != nil {
+		t.Fatalf("CreateBSDiffReader failed: %v", err)
+	}
+	gotBSD, err := ApplyBSDiff(orig, bsd)
+	if err != nil || !bytes.Equal(gotBSD, target) {
+		t.Fatalf("BSDiff streaming round-trip mismatch: err=%v eq=%v", err, bytes.Equal(gotBSD, target))
+	}
+
+	// 2. 8MB+ Piece Table zero-materialization verification for BPS & BSDiff streaming patch generation
+	const bigSz = 8*1024*1024 + 1024
+	bigA := make([]byte, bigSz)
+	bigB := make([]byte, bigSz)
+	bigB[bigSz-16] = 0xAB
+	bigB[bigSz-15] = 0xCD
+	ptA := buffer.NewPieceTableBuffer(bigA, "")
+	ptB := buffer.NewPieceTableBuffer(bigB, "")
+
+	bigBPS, err := CreateBPSReader(ptA, int64(ptA.Len()), ptB, int64(ptB.Len()))
+	if err != nil || len(bigBPS) == 0 {
+		t.Fatalf("8MB+ CreateBPSReader failed: err=%v len=%d", err, len(bigBPS))
+	}
+	bigBSD, err := CreateBSDiffReader(ptA, int64(ptA.Len()), ptB, int64(ptB.Len()))
+	if err != nil || len(bigBSD) == 0 {
+		t.Fatalf("8MB+ CreateBSDiffReader failed: err=%v len=%d", err, len(bigBSD))
+	}
+	if ptA.MaterializeCount() != 0 || ptB.MaterializeCount() != 0 {
+		t.Fatalf("expected 0 materializations on 8MB+ Piece Table patch generation, got ptA=%d ptB=%d", ptA.MaterializeCount(), ptB.MaterializeCount())
 	}
 }

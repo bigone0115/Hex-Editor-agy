@@ -1,7 +1,6 @@
 package patch
 
 import (
-	"bufio"
 	"bytes"
 	"compress/bzip2"
 	"compress/zlib"
@@ -16,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -61,6 +61,154 @@ func ExtractHunks(orig, target []byte) []Hunk {
 		hunks = append(hunks, Hunk{Offset: start, Data: cp})
 	}
 	return hunks
+}
+
+// ExtractHunksReader streams orig and target in 64 KiB chunks to extract contiguous modified hunks
+// without materializing either buffer in full.
+func ExtractHunksReader(orig io.ReaderAt, origSize int64, target io.ReaderAt, targetSize int64, maxTotalHunkBytes int64) ([]Hunk, error) {
+	if origSize < 0 || targetSize < 0 {
+		return nil, errors.New("유효하지 않은 버퍼 크기입니다")
+	}
+	if maxTotalHunkBytes <= 0 {
+		maxTotalHunkBytes = MaxPatchOutputSize
+	}
+	const chunkSz = 64 * 1024
+	bufO := make([]byte, chunkSz)
+	bufT := make([]byte, chunkSz)
+
+	var hunks []Hunk
+	var totalBytes int64
+	inHunk := false
+	var hunkStart int64
+	var curData []byte
+
+	flushHunk := func() {
+		if !inHunk {
+			return
+		}
+		cp := make([]byte, len(curData))
+		copy(cp, curData)
+		hunks = append(hunks, Hunk{Offset: int(hunkStart), Data: cp})
+		inHunk = false
+		curData = curData[:0]
+	}
+
+	for base := int64(0); base < targetSize; {
+		toRead := int64(chunkSz)
+		if toRead > targetSize-base {
+			toRead = targetSize - base
+		}
+		nT, errT := readExactOrEOF(target, bufT[:toRead], base)
+		if errT != nil {
+			return nil, fmt.Errorf("대상 버퍼 읽기 실패 (0x%X): %w", base, errT)
+		}
+		if nT == 0 {
+			break
+		}
+		nO := 0
+		if orig != nil && base < origSize {
+			oRead := int64(nT)
+			if oRead > origSize-base {
+				oRead = origSize - base
+			}
+			var errO error
+			nO, errO = readExactOrEOF(orig, bufO[:oRead], base)
+			if errO != nil {
+				return nil, fmt.Errorf("원본 버퍼 읽기 실패 (0x%X): %w", base, errO)
+			}
+		}
+		for i := 0; i < nT; i++ {
+			same := i < nO && bufO[i] == bufT[i]
+			if !same {
+				if !inHunk {
+					inHunk = true
+					hunkStart = base + int64(i)
+					curData = curData[:0]
+				}
+				totalBytes++
+				if totalBytes > maxTotalHunkBytes {
+					return nil, fmt.Errorf("총 변경 바이트가 안전 상한(%d bytes)을 초과했습니다", maxTotalHunkBytes)
+				}
+				curData = append(curData, bufT[i])
+			} else if inHunk {
+				flushHunk()
+			}
+		}
+		base += int64(nT)
+	}
+	flushHunk()
+	return hunks, nil
+}
+
+func readExactOrEOF(r io.ReaderAt, dst []byte, off int64) (int, error) {
+	if r == nil || len(dst) == 0 {
+		return 0, nil
+	}
+	n, err := r.ReadAt(dst, off)
+	if n == len(dst) || errors.Is(err, io.EOF) {
+		return n, nil
+	}
+	return n, err
+}
+
+// CreateIPSReader generates a standard IPS binary patch by streaming orig and target via io.ReaderAt.
+func CreateIPSReader(orig io.ReaderAt, origSize int64, target io.ReaderAt, targetSize int64) ([]byte, error) {
+	if targetSize > ipsMaxOffset {
+		return nil, fmt.Errorf("IPS 포맷은 최대 16MB(0xFFFFFF) 오프셋까지만 지원합니다 (현재 %d bytes)", targetSize)
+	}
+	hunks, err := ExtractHunksReader(orig, origSize, target, targetSize, ipsMaxOffset)
+	if err != nil {
+		return nil, err
+	}
+
+	var out bytes.Buffer
+	out.WriteString("PATCH")
+	var prevBuf [1]byte
+
+	for _, h := range hunks {
+		off := h.Offset
+		data := h.Data
+		for len(data) > 0 {
+			if off == ipsEOFMarker && off > 0 {
+				off--
+				prevByte := byte(0)
+				if target != nil && int64(off) < targetSize {
+					if n, _ := target.ReadAt(prevBuf[:], int64(off)); n == 1 {
+						prevByte = prevBuf[0]
+					}
+				}
+				data = append([]byte{prevByte}, data...)
+			}
+			if len(data) >= 8 && isUniformRun(data[:8]) {
+				runLen := 1
+				for runLen < len(data) && runLen < 0xFFFF && data[runLen] == data[0] {
+					runLen++
+				}
+				writeUint24BE(&out, off)
+				binary.Write(&out, binary.BigEndian, uint16(0))
+				binary.Write(&out, binary.BigEndian, uint16(runLen))
+				out.WriteByte(data[0])
+				off += runLen
+				data = data[runLen:]
+				continue
+			}
+			chunkLen := len(data)
+			if chunkLen > 0xFFFF {
+				chunkLen = 0xFFFF
+			}
+			writeUint24BE(&out, off)
+			binary.Write(&out, binary.BigEndian, uint16(chunkLen))
+			out.Write(data[:chunkLen])
+			off += chunkLen
+			data = data[chunkLen:]
+		}
+	}
+
+	out.WriteString("EOF")
+	if targetSize < origSize {
+		writeUint24BE(&out, int(targetSize))
+	}
+	return out.Bytes(), nil
 }
 
 // CreateIPS generates a standard IPS binary patch ("PATCH" ... "EOF") from orig to target.
@@ -139,12 +287,14 @@ func ApplyIPS(orig, patchData []byte) ([]byte, error) {
 		}
 		if string(patchData[pos:pos+3]) == "EOF" {
 			pos += 3
-			// Optional 3-byte truncation length
-			if pos+3 == len(patchData) {
+			rem := len(patchData) - pos
+			if rem == 3 {
 				truncSize := readUint24BE(patchData[pos : pos+3])
 				if truncSize < len(out) {
 					out = out[:truncSize]
 				}
+			} else if rem != 0 {
+				return nil, fmt.Errorf("IPS EOF 이후 손상된 트레일러 바이트(%d bytes)가 존재합니다", rem)
 			}
 			break
 		}
@@ -165,16 +315,15 @@ func ApplyIPS(orig, patchData []byte) ([]byte, error) {
 			rleLen := int(binary.BigEndian.Uint16(patchData[pos : pos+2]))
 			val := patchData[pos+2]
 			pos += 3
+			if rleLen == 0 {
+				return nil, errors.New("IPS RLE 길이가 0으로 손상되었습니다")
+			}
 
 			end := offset + rleLen
 			if end > MaxPatchOutputSize {
 				return nil, fmt.Errorf("IPS 출력 크기가 안전 상한(%d bytes)을 초과했습니다", MaxPatchOutputSize)
 			}
-			if end > len(out) {
-				grown := make([]byte, end)
-				copy(grown, out)
-				out = grown
-			}
+			out = growPatchBuffer(out, end)
 			for i := offset; i < end; i++ {
 				out[i] = val
 			}
@@ -186,11 +335,7 @@ func ApplyIPS(orig, patchData []byte) ([]byte, error) {
 			if end > MaxPatchOutputSize {
 				return nil, fmt.Errorf("IPS 출력 크기가 안전 상한(%d bytes)을 초과했습니다", MaxPatchOutputSize)
 			}
-			if end > len(out) {
-				grown := make([]byte, end)
-				copy(grown, out)
-				out = grown
-			}
+			out = growPatchBuffer(out, end)
 			copy(out[offset:end], patchData[pos:pos+size])
 			pos += size
 		}
@@ -239,6 +384,124 @@ func CreateBPS(orig, target []byte) ([]byte, error) {
 	patchCRC := crc32.ChecksumIEEE(out.Bytes())
 	binary.Write(&out, binary.LittleEndian, patchCRC)
 
+	return out.Bytes(), nil
+}
+
+// CreateBPSReader generates a standard BPS ("BPS1") binary patch by streaming orig and target
+// in 64 KiB chunks without materializing either file in memory.
+func CreateBPSReader(orig io.ReaderAt, origSize int64, target io.ReaderAt, targetSize int64) ([]byte, error) {
+	if origSize < 0 || targetSize < 0 {
+		return nil, errors.New("유효하지 않은 버퍼 크기입니다")
+	}
+	if targetSize > MaxPatchOutputSize {
+		return nil, fmt.Errorf("BPS 대상 크기가 안전 상한(%d bytes)을 초과했습니다", MaxPatchOutputSize)
+	}
+
+	var out bytes.Buffer
+	out.WriteString("BPS1")
+	writeBPSNumber(&out, uint64(origSize))
+	writeBPSNumber(&out, uint64(targetSize))
+	writeBPSNumber(&out, 0) // metadata length = 0
+
+	srcCRC := crc32.NewIEEE()
+	dstCRC := crc32.NewIEEE()
+
+	const chunkSz = 64 * 1024
+	bufO := make([]byte, chunkSz)
+	bufT := make([]byte, chunkSz)
+
+	var matchRun uint64
+	var diffRun []byte
+	var totalDiffBytes int64
+
+	flushMatch := func() {
+		if matchRun > 0 {
+			writeBPSNumber(&out, ((matchRun-1)<<2)|0) // SourceRead
+			matchRun = 0
+		}
+	}
+	flushDiff := func() {
+		if len(diffRun) > 0 {
+			writeBPSNumber(&out, ((uint64(len(diffRun))-1)<<2)|1) // TargetRead
+			out.Write(diffRun)
+			diffRun = diffRun[:0]
+		}
+	}
+
+	maxSize := origSize
+	if targetSize > maxSize {
+		maxSize = targetSize
+	}
+
+	for base := int64(0); base < maxSize; {
+		toRead := int64(chunkSz)
+		if toRead > maxSize-base {
+			toRead = maxSize - base
+		}
+
+		nO := 0
+		if orig != nil && base < origSize {
+			oRead := toRead
+			if oRead > origSize-base {
+				oRead = origSize - base
+			}
+			var err error
+			nO, err = readExactOrEOF(orig, bufO[:oRead], base)
+			if err != nil {
+				return nil, fmt.Errorf("원본 버퍼 읽기 실패: %w", err)
+			}
+			_, _ = srcCRC.Write(bufO[:nO])
+		}
+
+		nT := 0
+		if target != nil && base < targetSize {
+			tRead := toRead
+			if tRead > targetSize-base {
+				tRead = targetSize - base
+			}
+			var err error
+			nT, err = readExactOrEOF(target, bufT[:tRead], base)
+			if err != nil {
+				return nil, fmt.Errorf("대상 버퍼 읽기 실패: %w", err)
+			}
+			_, _ = dstCRC.Write(bufT[:nT])
+		}
+
+		if nO == 0 && nT == 0 {
+			break
+		}
+
+		for i := 0; i < nT; i++ {
+			if i < nO && bufO[i] == bufT[i] {
+				if len(diffRun) > 0 {
+					flushDiff()
+				}
+				matchRun++
+			} else {
+				if matchRun > 0 {
+					flushMatch()
+				}
+				totalDiffBytes++
+				if totalDiffBytes > MaxPatchOutputSize {
+					return nil, fmt.Errorf("BPS 패치 데이터 크기가 안전 상한(%d bytes)을 초과했습니다", MaxPatchOutputSize)
+				}
+				diffRun = append(diffRun, bufT[i])
+			}
+		}
+
+		step := nO
+		if nT > step {
+			step = nT
+		}
+		base += int64(step)
+	}
+	flushMatch()
+	flushDiff()
+
+	binary.Write(&out, binary.LittleEndian, srcCRC.Sum32())
+	binary.Write(&out, binary.LittleEndian, dstCRC.Sum32())
+	patchCRC := crc32.ChecksumIEEE(out.Bytes())
+	binary.Write(&out, binary.LittleEndian, patchCRC)
 	return out.Bytes(), nil
 }
 
@@ -433,6 +696,112 @@ func CreateBSDiff(orig, target []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// CreateBSDiffReader generates a "BSDIFFZ1" patch by streaming 64 KiB chunks directly into
+// zlib compressors without allocating full-file orig/target/diff slices in memory.
+func CreateBSDiffReader(orig io.ReaderAt, origSize int64, target io.ReaderAt, targetSize int64) ([]byte, error) {
+	if origSize < 0 || targetSize < 0 {
+		return nil, errors.New("유효하지 않은 버퍼 크기입니다")
+	}
+	if targetSize > MaxPatchOutputSize {
+		return nil, fmt.Errorf("BSDiff 대상 크기가 안전 상한(%d bytes)을 초과했습니다", MaxPatchOutputSize)
+	}
+
+	minLen := origSize
+	if targetSize < minLen {
+		minLen = targetSize
+	}
+	extraLen := int64(0)
+	if targetSize > origSize {
+		extraLen = targetSize - origSize
+	}
+
+	var ctrlRaw bytes.Buffer
+	writeOfftin(&ctrlRaw, minLen)
+	writeOfftin(&ctrlRaw, extraLen)
+	writeOfftin(&ctrlRaw, 0)
+	ctrlZ, err := zlibCompress(ctrlRaw.Bytes())
+	if err != nil {
+		return nil, err
+	}
+
+	var diffZBuf bytes.Buffer
+	diffZW := zlib.NewWriter(&diffZBuf)
+	const chunkSz = 64 * 1024
+	bufO := make([]byte, chunkSz)
+	bufT := make([]byte, chunkSz)
+	bufD := make([]byte, chunkSz)
+
+	for base := int64(0); base < minLen; {
+		toRead := int64(chunkSz)
+		if toRead > minLen-base {
+			toRead = minLen - base
+		}
+		nO, errO := readExactOrEOF(orig, bufO[:toRead], base)
+		if errO != nil {
+			_ = diffZW.Close()
+			return nil, fmt.Errorf("원본 버퍼 읽기 실패: %w", errO)
+		}
+		nT, errT := readExactOrEOF(target, bufT[:toRead], base)
+		if errT != nil {
+			_ = diffZW.Close()
+			return nil, fmt.Errorf("대상 버퍼 읽기 실패: %w", errT)
+		}
+		n := nO
+		if nT < n {
+			n = nT
+		}
+		if n <= 0 {
+			break
+		}
+		for i := 0; i < n; i++ {
+			bufD[i] = bufT[i] - bufO[i]
+		}
+		if _, err := diffZW.Write(bufD[:n]); err != nil {
+			_ = diffZW.Close()
+			return nil, err
+		}
+		base += int64(n)
+	}
+	if err := diffZW.Close(); err != nil {
+		return nil, err
+	}
+
+	var extraZBuf bytes.Buffer
+	extraZW := zlib.NewWriter(&extraZBuf)
+	for base := minLen; base < targetSize; {
+		toRead := int64(chunkSz)
+		if toRead > targetSize-base {
+			toRead = targetSize - base
+		}
+		nT, errT := readExactOrEOF(target, bufT[:toRead], base)
+		if errT != nil {
+			_ = extraZW.Close()
+			return nil, fmt.Errorf("대상 버퍼 추가 영역 읽기 실패: %w", errT)
+		}
+		if nT <= 0 {
+			break
+		}
+		if _, err := extraZW.Write(bufT[:nT]); err != nil {
+			_ = extraZW.Close()
+			return nil, err
+		}
+		base += int64(nT)
+	}
+	if err := extraZW.Close(); err != nil {
+		return nil, err
+	}
+
+	var out bytes.Buffer
+	out.WriteString("BSDIFFZ1")
+	writeOfftin(&out, int64(len(ctrlZ)))
+	writeOfftin(&out, int64(diffZBuf.Len()))
+	writeOfftin(&out, targetSize)
+	out.Write(ctrlZ)
+	out.Write(diffZBuf.Bytes())
+	out.Write(extraZBuf.Bytes())
+	return out.Bytes(), nil
+}
+
 // ApplyBSDiff applies either a standard "BSDIFF40" (bzip2) or "BSDIFFZ1" (zlib) patch to orig.
 func ApplyBSDiff(orig, patchData []byte) ([]byte, error) {
 	if len(patchData) < 32 {
@@ -459,6 +828,7 @@ func ApplyBSDiff(orig, patchData []byte) ([]byte, error) {
 	extraSlice := patchData[32+ctrlLen+diffLen:]
 
 	var ctrlR, diffR, extraR io.Reader
+	var zlibStreams []io.ReadCloser
 	if magic == "BSDIFF40" {
 		ctrlR = bzip2.NewReader(bytes.NewReader(ctrlSlice))
 		diffR = bzip2.NewReader(bytes.NewReader(diffSlice))
@@ -480,12 +850,13 @@ func ApplyBSDiff(orig, patchData []byte) ([]byte, error) {
 		}
 		defer extraRC.Close()
 		ctrlR, diffR, extraR = ctrlRC, diffRC, extraRC
+		zlibStreams = []io.ReadCloser{ctrlRC, diffRC, extraRC}
 	}
 
 	out := make([]byte, newSize)
 	oldPos := int64(0)
 	newPos := int64(0)
-	zeroProgressCount := 0
+	totalZeroProgress := 0
 	var ctrlBuf [24]byte
 
 	for newPos < newSize {
@@ -500,12 +871,10 @@ func ApplyBSDiff(orig, patchData []byte) ([]byte, error) {
 			return nil, errors.New("BSDiff add 길이가 유효하지 않습니다")
 		}
 		if addLen == 0 && extraLen == 0 {
-			zeroProgressCount++
-			if zeroProgressCount > 1024 {
+			totalZeroProgress++
+			if totalZeroProgress > 1024 {
 				return nil, errors.New("BSDiff 컨트롤 스트림에 진행 없는 블록이 과도하게 포함되어 있습니다")
 			}
-		} else {
-			zeroProgressCount = 0
 		}
 		if addLen > 0 {
 			if _, err := io.ReadFull(diffR, out[newPos:newPos+addLen]); err != nil {
@@ -546,6 +915,24 @@ func ApplyBSDiff(orig, patchData []byte) ([]byte, error) {
 			return nil, errors.New("BSDiff seekOff 정수 오버플로")
 		}
 		oldPos = nextOld
+	}
+
+	// For BSDIFFZ1, drain each zlib stream to EOF so Go's zlib verifies the trailing Adler-32 checksum.
+	if len(zlibStreams) > 0 {
+		streamNames := [3]string{"ctrl", "diff", "extra"}
+		var probe [1]byte
+		for idx, rc := range zlibStreams {
+			n, err := rc.Read(probe[:])
+			if n != 0 {
+				return nil, fmt.Errorf("BSDiff %s 스트림에 예상치 못한 잔여 데이터가 존재합니다", streamNames[idx])
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("BSDiff %s 스트림 무결성 검증(Adler-32) 실패: %w", streamNames[idx], err)
+			}
+			if cerr := rc.Close(); cerr != nil {
+				return nil, fmt.Errorf("BSDiff %s 스트림 종료 검증 실패: %w", streamNames[idx], cerr)
+			}
+		}
 	}
 
 	return out, nil
@@ -620,27 +1007,38 @@ if __name__ == "__main__":
 	return sb.String()
 }
 
-// GenerateCPatcher generates a standalone C99 binary patcher source file.
+// GenerateCPatcher generates a standalone C99 binary patcher source file with CRC-32 checks,
+// .bak backup creation, and temp-file atomic replacement.
 func GenerateCPatcher(orig, target []byte, targetName string) string {
 	if targetName == "" {
 		targetName = "target.bin"
 	}
 	hunks := ExtractHunks(orig, target)
+	origCRC := crc32.ChecksumIEEE(orig)
+	targetCRC := crc32.ChecksumIEEE(target)
+
 	var sb strings.Builder
-	sb.WriteString("/* Auto-generated standalone C99 binary patcher by AGY-HEX v3.1 */\n")
-	sb.WriteString("#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n\n")
+	sb.WriteString("/* Auto-generated standalone C99 binary patcher by AGY-HEX v4.0 */\n")
+	sb.WriteString("#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n")
+	sb.WriteString("#ifdef _WIN32\n#include <windows.h>\n#endif\n\n")
 	sb.WriteString(fmt.Sprintf("#define ORIG_SIZE %dUL\n", len(orig)))
-	sb.WriteString(fmt.Sprintf("#define TARGET_SIZE %dUL\n\n", len(target)))
+	sb.WriteString(fmt.Sprintf("#define TARGET_SIZE %dUL\n", len(target)))
+	sb.WriteString(fmt.Sprintf("#define ORIG_CRC32 0x%08XU\n", origCRC))
+	sb.WriteString(fmt.Sprintf("#define TARGET_CRC32 0x%08XU\n\n", targetCRC))
 
 	for idx, h := range hunks {
-		sb.WriteString(fmt.Sprintf("static const uint8_t hunk_%d[] = { ", idx))
+		sb.WriteString(fmt.Sprintf("static const uint8_t hunk_%d[] = {\n    ", idx))
 		for j, b := range h.Data {
 			if j > 0 {
-				sb.WriteString(", ")
+				if j%16 == 0 {
+					sb.WriteString(",\n    ")
+				} else {
+					sb.WriteString(", ")
+				}
 			}
 			sb.WriteString(fmt.Sprintf("0x%02X", b))
 		}
-		sb.WriteString(" };\n")
+		sb.WriteString("\n};\n")
 	}
 
 	sb.WriteString("\ntypedef struct { size_t offset; const uint8_t *data; size_t len; } PatchHunk;\n")
@@ -655,14 +1053,40 @@ func GenerateCPatcher(orig, target []byte, targetName string) string {
 	}
 	sb.WriteString("};\n\n")
 
+	sb.WriteString(`static uint32_t calc_crc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320U & (uint32_t)-(int32_t)(crc & 1U));
+        }
+    }
+    return ~crc;
+}
+
+static int write_all_file(const char *path, const uint8_t *buf, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    if (len > 0 && fwrite(buf, 1, len, fp) != len) {
+        fclose(fp);
+        return -1;
+    }
+    if (fflush(fp) != 0 || fclose(fp) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+`)
+
 	sb.WriteString(fmt.Sprintf(`int main(int argc, char **argv) {
-    const char *path = (argc > 1) ? argv[1] : %q;
+    const char *path = (argc > 1) ? argv[1] : %s;
     FILE *in = fopen(path, "rb");
     if (!in) { perror("fopen"); return 1; }
-    fseek(in, 0, SEEK_END);
+    if (fseek(in, 0, SEEK_END) != 0) { perror("fseek"); fclose(in); return 1; }
     long fsz = ftell(in);
-    fseek(in, 0, SEEK_SET);
-    if (fsz != (long)ORIG_SIZE) {
+    if (fsz < 0 || fseek(in, 0, SEEK_SET) != 0) { perror("ftell/fseek"); fclose(in); return 1; }
+    if ((unsigned long)fsz != (unsigned long)ORIG_SIZE) {
         fprintf(stderr, "Error: size mismatch (expected %%lu, got %%ld)\n", (unsigned long)ORIG_SIZE, fsz);
         fclose(in);
         return 1;
@@ -675,31 +1099,87 @@ func GenerateCPatcher(orig, target []byte, targetName string) string {
     }
     fclose(in);
 
+    uint32_t origCrc = calc_crc32(buf, ORIG_SIZE);
+    if (origCrc != ORIG_CRC32) {
+        fprintf(stderr, "Error: original CRC-32 mismatch (expected 0x%%08X, got 0x%%08X)\n", ORIG_CRC32, origCrc);
+        free(buf);
+        return 1;
+    }
+
+    size_t pathLen = strlen(path);
+    char *bakPath = (char *)malloc(pathLen + 16);
+    char *tmpPath = (char *)malloc(pathLen + 16);
+    if (!bakPath || !tmpPath) {
+        free(bakPath); free(tmpPath); free(buf); return 1;
+    }
+    snprintf(bakPath, pathLen + 16, "%%s.bak", path);
+    snprintf(tmpPath, pathLen + 16, "%%s.agy_tmp", path);
+
+    if (write_all_file(bakPath, buf, ORIG_SIZE) != 0) {
+        fprintf(stderr, "Error: backup write failed (%%s)\n", bakPath);
+        free(bakPath); free(tmpPath); free(buf);
+        return 1;
+    }
+
     size_t count = HUNKS_COUNT;
     for (size_t i = 0; i < count; i++) {
         memcpy(buf + HUNKS[i].offset, HUNKS[i].data, HUNKS[i].len);
     }
 
-    FILE *out = fopen(path, "wb");
-    if (!out) { perror("fopen write"); free(buf); return 1; }
-    if (TARGET_SIZE > 0 && fwrite(buf, 1, TARGET_SIZE, out) != TARGET_SIZE) {
-        fprintf(stderr, "Error: write failed\n"); free(buf); fclose(out); return 1;
+    uint32_t postCrc = calc_crc32(buf, TARGET_SIZE);
+    if (postCrc != TARGET_CRC32) {
+        fprintf(stderr, "Error: post-patch CRC-32 mismatch (expected 0x%%08X, got 0x%%08X)\n", TARGET_CRC32, postCrc);
+        free(bakPath); free(tmpPath); free(buf);
+        return 1;
     }
-    fclose(out);
+
+    if (write_all_file(tmpPath, buf, TARGET_SIZE) != 0) {
+        fprintf(stderr, "Error: temp file write failed (%%s)\n", tmpPath);
+        remove(tmpPath);
+        free(bakPath); free(tmpPath); free(buf);
+        return 1;
+    }
+
+#ifdef _WIN32
+    if (!MoveFileExA(tmpPath, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fprintf(stderr, "Error: atomic replace failed (backup kept at %%s)\n", bakPath);
+        remove(tmpPath);
+        free(bakPath); free(tmpPath); free(buf);
+        return 1;
+    }
+#else
+    if (rename(tmpPath, path) != 0) {
+        perror("rename");
+        remove(tmpPath);
+        free(bakPath); free(tmpPath); free(buf);
+        return 1;
+    }
+#endif
+
+    printf("[OK] Patched %%s (%%zu hunks, backup: %%s)\n", path, count, bakPath);
+    free(bakPath);
+    free(tmpPath);
     free(buf);
-    printf("[OK] Patched %%s (%%zu hunks)\n", path, count);
     return 0;
 }
-`, targetName))
+`, escapeCStringLiteral(targetName)))
 	return sb.String()
 }
 
-// WriteFileAtomic writes data to path via a temp file + Flush + Sync + Close + atomic Rename.
+// WriteFileAtomic writes data to path via a temp file + Sync + Close + atomic Rename,
+// preserving existing file permissions and retrying brief Windows sharing violations.
 func WriteFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
+	var existingPerm os.FileMode
+	hasExistingPerm := false
+	if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+		existingPerm = fi.Mode().Perm()
+		hasExistingPerm = true
+	}
+
 	tmp, err := os.CreateTemp(dir, ".agy_patch_*.tmp")
 	if err != nil {
 		return err
@@ -712,14 +1192,20 @@ func WriteFileAtomic(path string, data []byte) error {
 		}
 	}()
 
-	bw := bufio.NewWriterSize(tmp, 256*1024)
-	if _, err := bw.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+	if hasExistingPerm {
+		_ = tmp.Chmod(existingPerm)
 	}
-	if err := bw.Flush(); err != nil {
-		_ = tmp.Close()
-		return err
+	for written := 0; written < len(data); {
+		n, werr := tmp.Write(data[written:])
+		written += n
+		if werr != nil {
+			_ = tmp.Close()
+			return werr
+		}
+		if n == 0 {
+			_ = tmp.Close()
+			return io.ErrShortWrite
+		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
@@ -728,14 +1214,82 @@ func WriteFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
+
+	var renameErr error
+	backoff := 10 * time.Millisecond
+	for attempt := 0; attempt < 5; attempt++ {
+		renameErr = os.Rename(tmpPath, path)
+		if renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 4 {
+			time.Sleep(backoff)
+			backoff *= 2
+		}
 	}
-	cleanup = false
-	return nil
+	return renameErr
 }
 
 // --- Internal helpers ---
+
+func growPatchBuffer(out []byte, needed int) []byte {
+	if needed <= len(out) {
+		return out
+	}
+	if needed <= cap(out) {
+		oldLen := len(out)
+		out = out[:needed]
+		clear(out[oldLen:needed])
+		return out
+	}
+	newCap := cap(out) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	if newCap > MaxPatchOutputSize {
+		newCap = MaxPatchOutputSize
+	}
+	grown := make([]byte, needed, newCap)
+	copy(grown, out)
+	return grown
+}
+
+func escapeCStringLiteral(s string) string {
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch b {
+		case '\\':
+			sb.WriteString(`\\`)
+		case '"':
+			sb.WriteString(`\"`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '\t':
+			sb.WriteString(`\t`)
+		case '?':
+			// Prevent C trigraphs like "??=" or "??/"
+			if i+1 < len(s) && s[i+1] == '?' {
+				sb.WriteString(`\?`)
+			} else {
+				sb.WriteByte('?')
+			}
+		default:
+			if b >= 0x20 && b <= 0x7E {
+				sb.WriteByte(b)
+			} else {
+				// Use octal escape (always 3 digits) to avoid C hex-escape ambiguity with following hex chars.
+				sb.WriteString(fmt.Sprintf(`\%03o`, b))
+			}
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
+}
 
 func isUniformRun(b []byte) bool {
 	if len(b) == 0 {

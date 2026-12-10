@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"hex_editor_agy/internal/checksum"
@@ -24,7 +25,19 @@ func ParseTemplateAutoWithChecksums(raw []byte, data []byte, totalFileSize int64
 	if trimmed[0] == '{' {
 		return ParseCustomJSONTemplateWithChecksums(trimmed, data, totalFileSize)
 	}
-	return ParseScriptTemplateWithChecksums(string(raw), data, totalFileSize)
+	src := string(raw)
+	if IsCHeaderSource(src) {
+		if rootName, hx, err := ConvertCHeaderToHexpat(src); err == nil {
+			title, fields, specs, perr := ParseScriptTemplateWithChecksums(hx, data, totalFileSize)
+			if perr == nil {
+				if title == "" || title == "SCRIPT_TEMPLATE" {
+					title = "C_HEADER:" + rootName
+				}
+				return title, fields, specs, nil
+			}
+		}
+	}
+	return ParseScriptTemplateWithChecksums(src, data, totalFileSize)
 }
 
 // ParseCustomJSONTemplateWithChecksums evaluates a JSON template and extracts any declared checksum specs.
@@ -69,35 +82,50 @@ func ParseCustomJSONTemplateWithChecksums(jsonBytes []byte, data []byte, totalFi
 	fieldMap := make(map[string]jsonFieldInfo, len(spec.Fields))
 	vars := make(map[string]scriptVal, len(spec.Fields))
 
-	cursor := 0
+	cursor := int64(0)
 	for _, f := range spec.Fields {
-		off := f.Offset
+		off := int64(f.Offset)
 		if off < 0 {
 			off = cursor
 		}
 		col := parseTemplateColor(f.Color, 0xFF56B6C2)
 		sz := fieldByteSize(f.Type, f.Length)
-		if sz <= 0 || off >= len(data) {
+		if sz <= 0 || off >= totalFileSize {
 			continue
 		}
-		if sz > len(data)-off {
-			sz = len(data) - off
+		fullSz := int64(sz)
+		if fullSz > totalFileSize-off {
+			fullSz = totalFileSize - off
 		}
-		valStr := decodeCustomField(data[off:off+sz], f.Type, bo)
-		out = append(out, Field{
-			Name:     f.Name,
-			TypeName: f.Type,
-			Offset:   off,
-			Size:     sz,
-			ValueStr: valStr,
-			Color:    col,
-			Depth:    1,
-		})
-		fieldMap[f.Name] = jsonFieldInfo{offset: int64(off), size: sz, readOnly: f.ReadOnly}
-		if numVal, ok := decodeNumericValue(data[off:off+sz], f.Type, bo); ok {
-			vars[f.Name] = scriptVal{num: numVal}
+		// Register field metadata even beyond the header slice (e.g. footer checksum in 8MB+ files)
+		// so checksum declarations referencing footer fields resolve cleanly.
+		fieldMap[f.Name] = jsonFieldInfo{offset: off, size: int(fullSz), readOnly: f.ReadOnly}
+		cursor = off + fullSz
+
+		if off < int64(len(data)) {
+			readSz := int(fullSz)
+			if readSz > len(data)-int(off) {
+				readSz = len(data) - int(off)
+			}
+			valStr := decodeCustomField(data[int(off):int(off)+readSz], f.Type, bo)
+			typeName := f.Type
+			lowTyp := strings.ToLower(strings.TrimSpace(typeName))
+			if defaultBig && readSz > 1 && lowTyp != "ascii" && lowTyp != "bytes" && !strings.HasSuffix(lowTyp, "_be") {
+				typeName += "_be"
+			}
+			out = append(out, Field{
+				Name:     f.Name,
+				TypeName: typeName,
+				Offset:   int(off),
+				Size:     readSz,
+				ValueStr: valStr,
+				Color:    col,
+				Depth:    1,
+			})
+			if numVal, ok := decodeNumericValue(data[int(off):int(off)+readSz], f.Type, bo); ok {
+				vars[f.Name] = scriptVal{num: numVal}
+			}
 		}
-		cursor = off + sz
 	}
 
 	if len(spec.Checksums) == 0 {
@@ -205,10 +233,69 @@ func ParseCustomJSONTemplateWithChecksums(jsonBytes []byte, data []byte, totalFi
 			outSpec.ExcludeSelf = *cs.ExcludeSelf
 			outSpec.ExcludeSelfExplicit = true
 		}
+
+		// Optional Rocksoft custom CRC parameters (when Poly is specified or algorithm is custom-crc)
+		algNorm := strings.ToUpper(strings.TrimSpace(cs.Algorithm))
+		if cs.Poly != nil || algNorm == "CRC-CUSTOM" || algNorm == "CUSTOM-CRC" || algNorm == "CRC_CUSTOM" {
+			polyVal, perr := evalJSONUint64OrExpr(cs.Poly, vars, totalFileSize)
+			if perr != nil {
+				outSpec.DeclError = fmt.Sprintf("JSON checksum[%d]: 커스텀 CRC poly 오류: %v", idx, perr)
+				specs = append(specs, outSpec)
+				continue
+			}
+			var initVal, xorVal uint64
+			if cs.Init != nil {
+				initVal, perr = evalJSONUint64OrExpr(cs.Init, vars, totalFileSize)
+				if perr != nil {
+					outSpec.DeclError = fmt.Sprintf("JSON checksum[%d]: 커스텀 CRC init 오류: %v", idx, perr)
+					specs = append(specs, outSpec)
+					continue
+				}
+			}
+			if cs.XorOut != nil {
+				xorVal, perr = evalJSONUint64OrExpr(cs.XorOut, vars, totalFileSize)
+				if perr != nil {
+					outSpec.DeclError = fmt.Sprintf("JSON checksum[%d]: 커스텀 CRC xorout 오류: %v", idx, perr)
+					specs = append(specs, outSpec)
+					continue
+				}
+			}
+			bitWidth := cs.CRCWidth
+			if bitWidth == 0 && outSpec.FieldLength > 0 {
+				bitWidth = outSpec.FieldLength * 8
+			}
+			refIn := cs.RefIn != nil && *cs.RefIn
+			refOut := cs.RefOut != nil && *cs.RefOut
+			outSpec.CustomCRC = &checksum.CustomCRCParams{
+				Width:  bitWidth,
+				Poly:   polyVal,
+				Init:   initVal,
+				XorOut: xorVal,
+				RefIn:  refIn,
+				RefOut: refOut,
+			}
+		}
 		specs = append(specs, outSpec)
 	}
 
 	return title, out, specs, nil
+}
+
+func evalJSONUint64OrExpr(v any, vars map[string]scriptVal, totalFileSize int64) (uint64, error) {
+	if v == nil {
+		return 0, fmt.Errorf("값이 비어 있습니다")
+	}
+	if s, ok := v.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if u, err := strconv.ParseUint(trimmed, 0, 64); err == nil {
+			return u, nil
+		}
+	}
+	iv, err := evalJSONNumOrExpr(v, vars, totalFileSize)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(iv), nil
 }
 
 func evalJSONNumOrExpr(v any, vars map[string]scriptVal, totalFileSize int64) (int64, error) {
@@ -237,11 +324,19 @@ func evalJSONNumOrExpr(v any, vars map[string]scriptVal, totalFileSize int64) (i
 		if err != nil {
 			return 0, err
 		}
+		exprVars := make(map[string]scriptVal, len(vars)+4)
+		for k, val := range vars {
+			exprVars[k] = val
+		}
+		exprVars["eof"] = scriptVal{num: totalFileSize}
+		exprVars["EOF"] = scriptVal{num: totalFileSize}
+		exprVars["filesize"] = scriptVal{num: totalFileSize}
 		vm := &scriptVM{
-			toks:      toks,
-			vars:      vars,
-			totalSize: totalFileSize,
-			maxStep:   512,
+			toks:       toks,
+			vars:       exprVars,
+			totalSize:  totalFileSize,
+			maxStep:    512,
+			strictVars: true,
 		}
 		res, err := vm.evalExpr()
 		if err != nil {

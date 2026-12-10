@@ -79,3 +79,25 @@ func TestBruteForceXOR(t *testing.T) {
 		t.Fatalf("decoded payload mismatch")
 	}
 }
+
+func TestPhase4CryptoFixes(t *testing.T) {
+	// 1. Empty "hex:" or "0x" must return error
+	for _, raw := range []string{"hex:", "0x", "HEX:   ", "0X -- "} {
+		if _, err := ParseKeyOrIV(raw); err == nil {
+			t.Errorf("expected error for empty hex key %q", raw)
+		}
+	}
+
+	// 2. BruteForceXOR topN > 256 clamps to 256 (not 12) and breaks ties deterministically
+	allZero := bytes.Repeat([]byte{0x00}, 64)
+	cands := BruteForceXOR(allZero, 300)
+	if len(cands) != 256 {
+		t.Fatalf("expected topN=300 clamped to 256, got %d", len(cands))
+	}
+	// Uniform 0-entropy output ("eeee...") must be penalized below varied English plaintext
+	sUniform, _, _ := scorePlaintext(bytes.Repeat([]byte{'e'}, 64))
+	sEnglish, _, _ := scorePlaintext([]byte("The quick brown fox jumps over the lazy dog in the forest today."))
+	if sUniform >= sEnglish {
+		t.Errorf("0-entropy single-char run (%.2f) should score lower than English prose (%.2f)", sUniform, sEnglish)
+	}
+}

@@ -139,15 +139,34 @@
 - **CLI 헤드리스 배치 포렌식 분석 모드 (`--cli`, `internal/cli`, `cmd/hex-editor-agy`)**:
   - `--cli --format json|md --yara <rule.yar> --carve-dir <dir> --out <path>` 지원으로 GUI 없이 시그니처·해시·엔트로피·체크섬·IOC·카빙·PE ATT&CK·YARA 결과를 일괄 출력 및 포터블 단독 실행 폴백(`DefaultRules`) 완성
 
+### ✅ v3.7 — 상용 수준 역공학·템플릿·다중 인코딩·파이프라인·Diff 병합 & 세션 협업 (`v2_roadmap.md` + `v3_roadmap.md` 전 항목 완료)
+- **템플릿 `struct`/`enum`/`bitfield` & 구조체 인라인 편집 (`internal/templates`, `internal/checksum`)**:
+  - `.hexpat` 스크립트에 재사용 `struct`(중첩/배열)·`enum`·`bitfield` 선언 및 해석 추가, 좌측 독 원시 필드 직접 편집 + Kahn 위상 정렬 기반 DAG 중첩 체크섬 자동 복구, Rocksoft 파라미터 커스텀 CRC(`CRC-64/ECMA`, `CRC-64/ISO`, `SHA-256`) 지원
+  - PCAP/PCAPNG, Windows LNK, Prefetch(`SCCA`/`MAM`), Mach-O(32/64/FAT), PE Authenticode(PKCS#7), ELF `.dynamic`/`.got`/`.plt` 내장 파서 추가
+- **다중 인코딩 텍스트 뷰, 호버 인스펙션, Undo 타임라인 & 북마크 주석/CSV (`internal/ui`, `internal/buffer`)**:
+  - Hex 캔버스 우측 텍스트 열 `ASCII`/`UTF-8`/`UTF-16LE`/`EBCDIC(CP037)`/`LATIN-1` 순환 전환, 마우스 호버 바이트·북마크·최심부 구조체 필드 실시간 인스펙션, 우측 독 Undo/Redo 편집 이력 타임라인 롤백, 북마크 주석 편집 및 원자적 CSV/JSON 입출력 구현
+- **수치·UTF-16·정규식 검색(`F3`), 다단계 복호화 파이프라인 & 26종 Data Inspector (`internal/search`, `internal/crypto`, `internal/inspector`)**:
+  - 256 KiB 스트리밍 수치(`int/uint/float` LE/BE)·`UTF-16LE/BE`·1 MiB 정규식 검색, 캔버스·미니맵 동시 하이라이트, 전역 `F3`/`Shift+F3` 연속 탐색
+  - 최대 8단계 직렬 복호화/인코딩 파이프라인(`Base64→Zlib→XOR→AES` 등) 및 `float16`, `bfloat16`, `ULEB128/SLEB128`, `IPv6`, `OLE Date`, `Mac HFS+ Time`, 8비트 플래그(`b7..b0`) 인스펙터 추가
+- **역공학 워크플로우, 스트리밍 Diff 병합 & 릴리즈 자동화 (`internal/disasm`, `internal/demangle`, `internal/xref`, `internal/diff`, `internal/project`, `internal/cli`, `.github/workflows/release.yml`)**:
+  - 순수 Go Itanium C++/MSVC C++/Rust 심볼 디맹글러 + XREF 엔진, 5대 아키텍처 인라인 어셈블리 패처·분기 반전·라벨·오퍼랜드 컬러링, 바이트 시각화 스튜디오(Raw Pixel + 2D Digram), 포터블 세션 프로젝트(`.agyproj`)
+  - 스트리밍 `diff.CompareReader`/`ComputeStatsReader` 유사도 통계, `F7`/`Shift+F7` 점프, 단일 Undo 좌↔우 헝크 병합, 스트리밍 `YARA pe` 모듈, CLI `--format sarif`/`--template`/`--diff`/`--recursive` 및 Windows 태그 릴리즈 CD 파이프라인 완성
+
+### ✅ v4.0 — 내실화·UX 구조 정비·재동기화 Diff & 실전 엔진 깊이 고도화 (`v4_roadmap.md` D1~D8 완료)
+- **무제한 가상 리스트 & UI 구조 다이어트 (`internal/ui/click_pool.go`, `panels*.go`)**:
+  - `VirtualClickPool`(O(가시 행) 메모리) 도입으로 전 탭 256행 하드캡 완전 해제, ~3,500줄 `panels.go`를 4개 모듈로 분리, 하단 14개 탭을 4개 카테고리 그룹(**기본 분석 · 탐색·비교 · 역공학 · 포렌식·보안**)으로 재구성 및 최소 폭 `1100×680` 반응형 툴바 클리핑 4건 수정
+- **재동기화(Resync) Binary Diff, 플로팅 호버 툴팁 & 스마트 드래그 앤 드롭 (`internal/diff/resync.go`, `internal/ui`)**:
+  - 슬라이딩 앵커 재동기화 Diff(`INSERTED`/`DELETED`/`MODIFIED`, 좌/우 독립 오프셋, 단일 Undo 삽입/삭제/수정 병합) 구현, 경계 자동 반전 플로팅 호버 툴팁 카드(`u16`/`u32` 미리보기 + 북마크/구조체 필드) 및 `.agyproj`/`.hexpat`/`.yar` 스마트 드래그 앤 드롭 연동
+- **실전 역공학·템플릿 깊이 보강 & 실전 도그푸딩 스위트 (`internal/templates`, `internal/demangle`, `internal/disasm`, `internal/cli`)**:
+  - `.hexpat` `@ offset`, `union`, `using`/`typedef`, `#pragma endian`, `import`, C-스타일 후위 배열, `le`/`be` 한정자, `$`/`sizeof($)`, 비트 연산자 호환
+  - Itanium ABI 5.1.8 치환 테이블·MSVC 구체 시그니처 디맹글러, `fs:`/`gs:`/`lock`/`movsxd`/8비트 연산/SSE FP x86-64 디코더 확장, 실제 `notepad.exe`/`icon_brand.png` 도그푸딩 및 다중 해상도 레이아웃 QA 스위트 추가
+
 ---
 
-## 2. 향후 차세대 로드맵 (v3.7+ — 심화 역공학·세션 협업 & 배포 자동화)
+## 2. 향후 차세대 로드맵 (v4.1+ — 확장 협업·플러그인 & 멀티플랫폼)
 
 | 우선순위 | 항목 | 상세 내용 |
 | :---: | :--- | :--- |
-| **P1** | **인라인 어셈블리 패치 & XREF / 함수 탐색** | 기존 NOP 패치를 확장해 x86-64/ARM64/RISC-V 핵심 분기·이동 명령 인라인 패치, `CALL`/`JMP` 및 문자열 상호 참조(XREF) 역추적, PE/ELF 심볼·함수 프롤로그 네비게이션 |
-| **P1** | **구조체 파서 추가 확장 & 구조체 필드 직접 편집** | PE Authenticode 서명 영역, ELF `.dynamic`/`.got`/`.plt`, Mach-O 헤더 파서 추가 및 템플릿 트리 내 필드 값 직접 수정(엔디안 자동 인코딩 + 단일 Undo) |
-| **P1** | **커스텀 CRC/해시 체크섬 & 다중 의존 순차 복구** | 커스텀 CRC 파라미터(`poly`/`init`/`xorout`/`refin`/`refout`), CRC-64/SHA-256 선언 지원 및 비순환 다중 체크섬(내부→외부) 위상 정렬 기반 순차 재계산·일괄 복구 |
-| **P2** | **SARIF 출력 & 대용량 스트리밍 bsdiff 생성** | `--cli --format sarif` 정적 분석 표준 포맷 추가 및 초대용량 Piece Table 간 저메모리 스트리밍 Diff·패치 생성 |
-| **P2** | **분석 세션 프로젝트 파일 (`.agyproj`)** | 북마크, 오프셋 주석, 커스텀 템플릿/체크섬 규칙, YARA 룰, 카빙/PE/IOC 분석 결과, 열린 파일·Diff 페어링 상태를 단일 프로젝트 파일로 저장·복원·팀 공유 |
-| **P2** | **자동 릴리즈 패키징 CD** | GitHub Actions 기반 Windows(`amd64`/`arm64`) 태그 릴리즈 단독 실행 바이너리·설치 패키지·체크섬(`SHA256SUMS`) 자동 배포 |
+| **P1** | **템플릿 라이브러리 프리셋 팩 & C 헤더(`.h`) 자동 임포트** | 표준 C struct/enum 헤더 파일을 `.hexpat`/JSON 템플릿으로 변환하는 내장 컨버터 및 포맷별 커뮤니티 템플릿 프리셋 팩 확장 |
+| **P1** | **고급 CFG(제어 흐름 그래프) & 함수 경계 복원** | XREF·분기 타깃 데이터를 기반으로 한 경량 기본 블록(Basic Block) 분해 및 함수 요약 패널 |
+| **P2** | **크로스 플랫폼 빌드(Linux/macOS)** | `internal/platform` 추상화 레이어를 확장해 Linux/macOS 네이티브 파일 대화상자·클립보드·`mmap` 백엔드 지원 |
